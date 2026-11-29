@@ -26,13 +26,13 @@ class Element {
 export async function runWeb(fetch, search = '', config = {
   appviewUrl: 'https://appview.example.org',
   clientKey: 'hvc_test_default',
-}) {
+}, hostname = 'mosimo.example.org') {
   const elements = Object.fromEntries(['feed', 'status', 'more', 'hideAlerts'].map(id => [id, new Element('div')]));
   elements.hideAlerts.checked = false;
   const context = vm.createContext({
     URL, URLSearchParams, AbortSignal, Date, Map,
     MOSIMO_CONFIG: config,
-    location: { search }, fetch, setInterval() {},
+    location: { search, hostname }, fetch, setInterval() {},
     document: { getElementById: id => elements[id], createElement: tag => new Element(tag) },
   });
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
@@ -48,6 +48,7 @@ export async function runWeb(fetch, search = '', config = {
   return {
     ...elements,
     async refresh() { await vm.runInContext('load()', context); },
+    async identities() { await Promise.all(vm.runInContext('[...lookups.values()]', context)); },
     async morePosts() { elements.more.listeners.click(); await idle(); },
     articles() { return elements.feed.querySelectorAll('article'); },
     toggleAlerts(checked) { elements.hideAlerts.checked = checked; elements.hideAlerts.listeners.change(); },

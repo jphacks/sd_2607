@@ -75,9 +75,13 @@ test('without `created`, the time is the AppView first arrival labelled 受信, 
 });
 
 test('optional public client key and override survive every page and refresh without leaking to PLC', async () => {
-  for (const [key, search, apiOrigin, clientKey = 'hvc_test_default'] of [
+  const override = `?did=${did}&client_key=hvc_regression_override&appview=https://custom-appview.invalid`;
+  for (const [key, search, apiOrigin, clientKey = 'hvc_test_default', hostname] of [
     ['hvc_test_default', `?did=${did}`, 'https://appview.example.org'],
-    ['hvc_regression_override', `?did=${did}&client_key=hvc_regression_override&appview=https://custom-appview.invalid`, 'https://custom-appview.invalid'],
+    ['hvc_regression_override', override, 'https://custom-appview.invalid', undefined, 'localhost'],
+    ['hvc_regression_override', override, 'https://custom-appview.invalid', undefined, '[::1]'],
+    // Served from a public host, a crafted link must not change the data source.
+    ['hvc_test_default', override, 'https://appview.example.org'],
     [null, `?did=${did}`, 'https://appview.example.org', null],
   ]) {
     const calls = [];
@@ -88,7 +92,7 @@ test('optional public client key and override survive every page and refresh wit
       return json(url.searchParams.has('cursor')
         ? { records: [post('older')] }
         : { records: [post('one')], cursor: '1' });
-    }, search, { appviewUrl: 'https://appview.example.org', clientKey });
+    }, search, { appviewUrl: 'https://appview.example.org', clientKey }, hostname);
     await client.morePosts();
     await client.refresh();
     assert.equal(client.articles().length, 2);
@@ -152,4 +156,29 @@ test('hide-alerts toggle hides BSAF originals and hazard/official-source posts, 
   assert.match(client.feed.children[0].textContent, /警報・注意報を隠しています/);
   client.toggleAlerts(false);
   assert.deepEqual(texts(), ['bsaf alert']);
+});
+
+test('a PLC handle is shown only when it resolves back to the same DID through the configured AppView', async () => {
+  const good = 'did:plc:goodgoodgoodgoodgood', bad = 'did:plc:badbadbadbadbadbadbad';
+  const claims = { [good]: 'good.example', [bad]: 'city.example.lg.jp' };
+  const owners = { 'good.example': good, 'city.example.lg.jp': 'did:plc:thecitythecitythecity' };
+  const resolved = [];
+  const client = await runWeb(async input => {
+    const url = new URL(input);
+    if (url.hostname === 'plc.directory') return json({ alsoKnownAs: [`at://${claims[decodeURIComponent(url.pathname.slice(1))]}`] });
+    if (url.pathname === '/xrpc/com.atproto.identity.resolveHandle') {
+      resolved.push(url);
+      return json({ did: owners[url.searchParams.get('handle')] });
+    }
+    return json({ records: [
+      post('good', { uri: `at://${good}/dev.jisaku.mosimo.post/3aaaaaaaaaaaa` }),
+      post('bad', { uri: `at://${bad}/dev.jisaku.mosimo.post/3aaaaaaaaaaaa` }),
+    ] });
+  }, '?appview=https://attacker.invalid');
+  await client.identities();
+  const names = client.articles().map(a => a.querySelector('.name').textContent);
+  assert.deepEqual(names, ['@good.example', bad.slice(0, 16) + '…'], 'unverified claim falls back to the short DID');
+  assert.equal(resolved.length, 2);
+  assert.ok(resolved.every(url => url.origin === 'https://appview.example.org'), 'override ignored off localhost');
+  assert.ok(resolved.every(url => url.searchParams.get('client_key') === 'hvc_test_default'));
 });

@@ -35,9 +35,12 @@
 <script src="/config.js"></script>
 <script>
 const params = new URLSearchParams(location.search);
-const APPVIEW = params.get('appview') || globalThis.MOSIMO_CONFIG.appviewUrl;
+// The data source is chosen by config.js. A URL override is for local development only, so a crafted link
+// cannot make the public page show another server's posts.
+const LOCAL = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+const APPVIEW = (LOCAL && params.get('appview')) || globalThis.MOSIMO_CONFIG.appviewUrl;
 // Public HappyView client key: an app identifier checked against allowed origins, not a secret.
-const CLIENT_KEY = params.get('client_key') || globalThis.MOSIMO_CONFIG.clientKey;
+const CLIENT_KEY = (LOCAL && params.get('client_key')) || globalThis.MOSIMO_CONFIG.clientKey;
 const FEED = new URL('/xrpc/dev.jisaku.mosimo.getFeed', APPVIEW);
 FEED.searchParams.set('limit', '50');
 if (CLIENT_KEY) FEED.searchParams.set('client_key', CLIENT_KEY);
@@ -56,20 +59,31 @@ const lookups = new Map(); // did -> Promise
 const short = did => did.length > 20 ? did.slice(0, 16) + '…' : did;
 const name = did => handles.get(did) || short(did);
 
-// ponytail: shows the PLC alsoKnownAs handle without the bidirectional DNS/well-known check; add it if handles must be trusted.
+// 4xx is a definite answer and may be cached; 5xx, 429 and network errors are transient and throw.
+const getJson = url => fetch(url, { signal: AbortSignal.timeout(10000) }).then(r => {
+  if (r.ok) return r.json();
+  if (r.status >= 500 || r.status === 429) throw new Error(r.status);
+  return null;
+});
+
+// The PLC alsoKnownAs claim is shown only when that handle resolves back to the same DID (bidirectional check,
+// as apps/gov-web does); otherwise the short DID stays. The AppView resolves it, so no third-party origin is added.
+// A verified handle names a domain the DID controls, not an official identity (annotation §5.1).
 function resolve(did) {
   if (!did.startsWith('did:plc:') || lookups.has(did)) return;
-  lookups.set(did, fetch(`https://plc.directory/${encodeURIComponent(did)}`, { signal: AbortSignal.timeout(10000) })
-    .then(r => r.ok ? r.json() : null)
-    .then(doc => {
-      const aka = doc?.alsoKnownAs?.find(a => a.startsWith('at://'));
-      if (!aka) return;
-      handles.set(did, '@' + aka.slice(5));
-      for (const el of feed.querySelectorAll('[data-did]')) {
-        if (el.dataset.did === did) render.fill(el, did);
-      }
-    })
-    .catch(() => {}));
+  lookups.set(did, (async () => {
+    const aka = (await getJson(`https://plc.directory/${encodeURIComponent(did)}`))?.alsoKnownAs;
+    const handle = Array.isArray(aka) && aka.find(a => typeof a === 'string' && a.startsWith('at://'))?.slice(5);
+    if (!handle) return;
+    const url = new URL('/xrpc/com.atproto.identity.resolveHandle', APPVIEW);
+    url.searchParams.set('handle', handle);
+    if (CLIENT_KEY) url.searchParams.set('client_key', CLIENT_KEY);
+    if ((await getJson(url))?.did !== did) return;
+    handles.set(did, '@' + handle);
+    for (const el of feed.querySelectorAll('[data-did]')) {
+      if (el.dataset.did === did) render.fill(el, did);
+    }
+  })().catch(() => { lookups.delete(did); })); // transient failure: retry on the next render
 }
 
 function color(did) {
