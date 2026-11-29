@@ -13,10 +13,15 @@ public enum HazardAlerts {
         public let danger: Bool
         /// An authorized re-post (importer §3): takes part in folding (public §8.1).
         public let importAuthorized: Bool
+        /// The sender's chain is confirmed now (the app's 「発信者確認済み」), whatever its roles.
+        public let confirmed: Bool
+        /// Distinct endorsers other than the author and this device ([independentEndorsers]).
+        public let endorsers: Int
         public let ext: PostExtensions
-        public init(id: String, pubkey: String, createdAt: Int64, official: Bool, danger: Bool = false, importAuthorized: Bool = false, ext: PostExtensions) {
+        public init(id: String, pubkey: String, createdAt: Int64, official: Bool, danger: Bool = false, importAuthorized: Bool = false,
+                    confirmed: Bool = false, endorsers: Int = 0, ext: PostExtensions) {
             self.id = id; self.pubkey = pubkey; self.createdAt = createdAt; self.official = official; self.danger = danger
-            self.importAuthorized = importAuthorized; self.ext = ext
+            self.importAuthorized = importAuthorized; self.confirmed = confirmed; self.endorsers = endorsers; self.ext = ext
         }
         var repost: RepostGroups.Post { RepostGroups.Post(id: id, createdAt: createdAt, ext: ext) }
     }
@@ -40,8 +45,16 @@ public enum HazardAlerts {
     public static let maxAgeSeconds: Int64 = 6 * 3600
     /// A user's danger report is about the moment.
     public static let dangerMaxAgeSeconds: Int64 = 3600
-    /// A user's danger report counts when its origin, or an area element or its centre, is this close to here.
+    /// A user's danger report counts when its origin, or the nearest edge of one of its area elements (0 inside), is this close to here.
     public static let dangerNearMeters: Double = 2000
+    /// Endorsements (annotation, endorsement relation) from someone other than the author and this device that a danger
+    /// report without a confirmed chain needs before it notifies anyone.
+    /// ponytail: counts keys, so one person with several keys can endorse their own report; the upgrade path is reputation
+    /// from an author's history and linked accounts.
+    public static let minEndorsers = 1
+    /// The largest declared area (circle radius, or a geohash cell's half-diagonal) that counts for the proximity of a report
+    /// without a confirmed chain; a wider claim would reach every device in it. Its origin point counts regardless.
+    public static let areaCapMeters: Double = 10_000
     /// Alerts arriving within this time of a notification's first one are folded into it (「ほかN件」).
     public static let batchMillis: Int64 = 30_000
 
@@ -52,7 +65,8 @@ public enum HazardAlerts {
     /// Official (genres A–C): `Actual`, no all-clear, at most [maxAgeSeconds] old; then, with [here] inside its area,
     /// `Extreme`/`Severe`/`Moderate`; outside, never; with no area, [here] unknown or the containment unknown (geo §4.2),
     /// `Extreme` only.
-    /// Danger (genre D): not official, at most [dangerMaxAgeSeconds] old, [here] known and [near] it.
+    /// Danger (genre D): not official, at most [dangerMaxAgeSeconds] old, [here] known and [near] it. Without a confirmed chain
+    /// it also needs [minEndorsers] endorsers, and only areas up to [areaCapMeters] count; it notifies once they arrive.
     public static func due(_ posts: [Candidate], me: String?, here: GeoPoint?, nowSeconds: Int64, notified: Set<String>) -> [Alert] {
         let fresh = posts.compactMap { p -> Alert? in
             guard !notified.contains(p.id), p.pubkey != me else { return nil }
@@ -65,7 +79,8 @@ public enum HazardAlerts {
                 }
                 return Alert(post: p, genre: genre(h))
             }
-            guard !p.official, p.danger, p.createdAt >= nowSeconds - dangerMaxAgeSeconds, let here, near(p.ext, here) else { return nil }
+            guard !p.official, p.danger, p.createdAt >= nowSeconds - dangerMaxAgeSeconds, let here, p.confirmed || p.endorsers >= minEndorsers,
+                  near(p.ext, here, anyArea: p.confirmed) else { return nil }
             return Alert(post: p, genre: .nearbyDanger)
         }
         guard !fresh.isEmpty else { return [] }
@@ -105,17 +120,38 @@ public enum HazardAlerts {
         }
     }
 
-    /// Within [dangerNearMeters] of [here]: the origin, an area element containing it, or an element's centre.
-    static func near(_ ext: PostExtensions, _ here: GeoPoint) -> Bool {
-        func close(_ lat: Double, _ lng: Double) -> Bool { distanceMeters(GeoPoint(lat: lat, lng: lng), here) <= dangerNearMeters }
-        if let o = ext.origin, close(Double(o.lat) / 1e6, Double(o.lon) / 1e6) { return true }
-        return ext.regions.contains { r in
-            if contains(r, here) { return true }
+    /// Within [dangerNearMeters] of [here]: the origin, or the nearest edge of an area element (0 inside), as on Android.
+    /// Unless [anyArea], only elements up to [areaCapMeters] count.
+    static func near(_ ext: PostExtensions, _ here: GeoPoint, anyArea: Bool = true) -> Bool {
+        if let o = ext.origin, distanceMeters(GeoPoint(lat: Double(o.lat) / 1e6, lng: Double(o.lon) / 1e6), here) <= dangerNearMeters { return true }
+        return regionsDistanceMeters(anyArea ? ext.regions : ext.regions.filter(small), here).map { $0 <= dangerNearMeters } ?? false
+    }
+
+    /// Meters from [p] to the nearest edge of an area union, 0 inside; nil when no element is readable. A geohash cell is measured
+    /// to its nearest point by clamping (fine for the small cells and short distances this is used for).
+    static func regionsDistanceMeters(_ regions: [Region], _ p: GeoPoint) -> Double? {
+        regions.compactMap { r -> Double? in
             switch r {
-            case let .circle(lat, lon, _): return close(Double(lat) / 1e6, Double(lon) / 1e6)
-            case let .geohash(h): return geohashBounds(h).map { close(($0.0 + $0.2) / 2, ($0.1 + $0.3) / 2) } ?? false
+            case let .geohash(h):
+                return geohashBounds(h).map { b in distanceMeters(GeoPoint(lat: min(max(p.lat, b.0), b.2), lng: min(max(p.lng, b.1), b.3)), p) }
+            case let .circle(lat, lon, radius):
+                return max(distanceMeters(GeoPoint(lat: Double(lat) / 1e6, lng: Double(lon) / 1e6), p) - Double(radius) / 1000, 0)
             }
+        }.min()
+    }
+
+    /// A circle of radius at most [areaCapMeters], or a geohash cell whose half-diagonal is at most that.
+    static func small(_ region: Region) -> Bool {
+        switch region {
+        case let .circle(_, _, r): return Double(r) / 1000 <= areaCapMeters
+        case let .geohash(h): return geohashBounds(h).map { distanceMeters(GeoPoint(lat: $0.0, lng: $0.1), GeoPoint(lat: $0.2, lng: $0.3)) / 2 <= areaCapMeters } ?? false
         }
+    }
+
+    /// Distinct endorsers (DID, else key) among a post's endorsement annotations, leaving out its author (by key or DID) and
+    /// this device ([me], a Nostr key).
+    public static func independentEndorsers(_ endorsements: [(pubkey: String, did: String?)], author: String, authorDid: String?, me: String?) -> Int {
+        Set(endorsements.filter { $0.pubkey != author && $0.pubkey != me && ($0.did == nil || $0.did != authorDid) }.map { $0.did ?? $0.pubkey }).count
     }
 
     /// geo §4.2 over the union of [areas]: true inside a readable element; false only when every element was read and none

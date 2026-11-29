@@ -73,7 +73,7 @@ struct SettingsScreen: View {
         return [(.earthquake, "waveform.path.ecg", Mosimo.danger, "地震", official),
                 (.weather, "cloud.rain.fill", Mosimo.warning, "気象警報・注意報", official),
                 (.otherOfficial, "exclamationmark.triangle.fill", Mosimo.warning, "その他の公式情報（津波・火山など）", official),
-                (.nearbyDanger, "person.wave.2", Mosimo.info, "近くの危険情報", "現在地から2km以内の「危険」の投稿（1時間以内・利用者の投稿で未確認）")]
+                (.nearbyDanger, "person.wave.2", Mosimo.info, "近くの危険情報", "現在地から2km以内・投稿から1時間以内の、利用者の「危険」投稿のうち、ほかの利用者が「確認した」もの（未確認情報）")]
     }
 
     private func unique(_ items: [String]) -> [String] { items.reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }

@@ -2,9 +2,6 @@ import MosimoCore
 import SwiftUI
 
 extension PostView {
-    /// hazard §8: the post's own chain, confirmed now against the local roots, ends in `public-information` or in an importer
-    /// authorized for its (Bot, type); else a user claim. Checked from the post itself, so mesh, relay and import all agree.
-    var officialHazard: Bool { chain.map { $0.confirmedNow && ($0.publicInformation || $0.importAuthorized) } == true }
     /// Severity colour for official notices only; a user claim never looks like an alert.
     var hazardColor: Color? { ext.hazard.map { officialHazard ? severityColor($0) : Mosimo.textSecondary } }
     /// Area colour on the map: severity for official notices, nil (keep the default) otherwise.

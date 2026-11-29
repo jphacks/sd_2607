@@ -147,7 +147,7 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(m.stopped(post.event), "one reporter counts once")
         let r3 = try c.createReport(post.event, type: "illegal", comment: "理由", nowMillis: now)
         m.absorb(r3)
-        XCTAssertTrue(m.stopped(post.event) && m.skip(post.event.id))
+        XCTAssertTrue(m.stopped(post.event))
         // delete §5: withdrawing a report drops it from the count.
         m.absorb(try c.createDeletion(r3, nowMillis: now + 2000, previous: RepositoryState()).event)
         XCTAssertFalse(m.stopped(post.event))
@@ -157,6 +157,56 @@ final class CoreTests: XCTestCase {
         m.absorb(deletion)
         XCTAssertTrue(m.deleted(post.event))
         XCTAssertEqual(try EventCodec.decode(try EventCodec.encode(r3)), r3)
+    }
+
+    /// report §2 lets a node change the threshold per target: an official event and a key-revocation notice with two
+    /// reports are still requested, kept and forwarded; an ordinary post stops, is refused on arrival and not requested
+    /// again; the author's deletion still stops the official one.
+    func testReportsDoNotStopOfficialEventsOrRevocationNotices() throws {
+        let a = try author(), b = try author(10), c = try author(20)
+        let official = try a.createPost("公式", nowMillis: now)
+        let ordinary = try author(30).createPost("通常", nowMillis: now).event
+        let notice = try revocationNotice(key(50), carrier: try author(40))
+        let m = Moderation()
+        m.official = { $0.id == official.event.id }
+        for target in [official.event, ordinary, notice] { for r in [b, c] { m.absorb(try r.createReport(target, type: "spam", nowMillis: now)) } }
+        XCTAssertFalse(m.stopped(official.event))
+        XCTAssertFalse(m.stopped(notice))
+        XCTAssertTrue(m.stopped(ordinary))
+
+        let source = MeshEngine(clockConfidence: .trusted), sink = MeshEngine(clockConfidence: .trusted)
+        for e in [official.event, ordinary, notice] { try source.originate(e, nowMillis: now, elapsedMillis: 0) }
+        sink.admit = { !m.stopped($0) }
+        sink.suppressed = m.stopped
+        let link = Loopback()
+        let ex = Exchange(engine: source, now: { self.now }, elapsed: { 0 }), ey = Exchange(engine: sink, now: { self.now }, elapsed: { 0 })
+        link.ends = [("x", ex), ("y", ey)]
+        ex.connected(link, "x", node: nil); ey.connected(link, "y", node: nil)
+        link.run()
+        XCTAssertEqual(link.wanted(by: "y"), [official.event.id, ordinary.id, notice.id])
+        XCTAssertEqual(Set(sink.entries().map(\.event.id)), [official.event.id, notice.id])
+        XCTAssertEqual(Set(sink.inventory(nowMillis: now, elapsedMillis: 0)), [official.event.id, notice.id])
+        // A new contact: the refused ordinary post is not requested again.
+        ex.disconnected(link, "x"); ey.disconnected(link, "y"); link.sent.removeAll()
+        ex.connected(link, "x", node: nil); ey.connected(link, "y", node: nil)
+        link.run()
+        XCTAssertFalse(link.wanted(by: "y").contains(ordinary.id))
+
+        m.absorb(try a.createDeletion(official.event, nowMillis: now + 1000, previous: official.repository).event)
+        XCTAssertTrue(m.stopped(official.event))
+    }
+
+    /// attest.revocation §5: a self-signed notice for [subject], carried as a control event by [carrier].
+    private func revocationNotice(_ subject: [UInt8], carrier: Author) throws -> NostrEvent {
+        let pub = try Secp.xOnlyPublicKey(subject)
+        let body: [String: Cbor] = ["$type": .text(Attest.notice), "issuer": .bytes(pub), "subject": .bytes(pub), "issuedAt": .text("2026-10-17T00:00:00Z"),
+                                    "effectiveAt": .text("2026-10-17T00:00:00Z"), "blocks": .array([])]
+        let notice: Cbor = .map(["body": .map(body), "sig": .bytes(try Secp.signSchnorr(sha256(try CanonicalCbor.encode(.map(body))), subject))])
+        let ext = B64.encode(try CanonicalCbor.encode(.map(["notice": notice])))
+        let event = try carrier.signEvent(AtRepository.controlKind, [AtRepository.topicTag, ["t", AtRepository.revocationTopic],
+                                                                      [AtRepository.extPrefix + Attest.revocationType, ext]], "", nowMillis: now)
+        XCTAssertNotNil(try Attest.revocationOf(event))
+        return event
     }
 
     func testNegentropyFindsSymmetricDifference() throws {
@@ -284,9 +334,10 @@ final class CoreTests: XCTestCase {
 final class Recorder: Link {
     let name = "rec"
     var rejected = [String](), disconnected = [String]()
+    var sent = [[UInt8]]()
     func start(node: String, listener: LinkListener) {}
     func stop() {}
-    func send(_ peer: String, _ message: [UInt8]) -> Bool { true }
+    func send(_ peer: String, _ message: [UInt8]) -> Bool { sent.append(message); return true }
     func queued(_ peer: String) -> Int { 0 }
     func disconnect(_ peer: String) { disconnected.append(peer) }
     func synced(_ peer: String) {}
@@ -303,6 +354,102 @@ final class ExchangeRejectTests: XCTestCase {
         XCTAssertEqual(link.rejected, ["p"])
         XCTAssertEqual(link.disconnected, ["p"])
     }
+
+    /// mesh.time is peer-supplied: an out-of-range `now` is ignored (no skew, no trap) and the session stays up.
+    func testHostileTimeHintIsIgnored() throws {
+        for (peerNow, reported) in [(Int64.min, false), (-1, false), ((1 << 40) + 1, false), (Int64.max, false), (1_800_000_000, true)] {
+            let link = Recorder()
+            var skews = [Int64]()
+            let ex = Exchange(engine: MeshEngine(), now: { 1_800_000_000_000 }, elapsed: { 0 }, onTimeHint: { _, delta, _ in skews.append(delta) })
+            ex.connected(link, "p", node: nil)
+            let hint: [String: Cbor] = ["$type": .text(Messages.timeHint), "now": .int(peerNow), "confidence": .int(2)]
+            ex.message(link, "p", try Messages.encode(.hello(nonce: [1, 2, 3, 4, 5, 6, 7, 8], maxBundleBytes: 65536, routes: 3, initialCredit: 4096,
+                                                             maxMessageBytes: 16384, extensions: [hint])))
+            XCTAssertEqual(skews, reported ? [0] : [], "\(peerNow)")
+            XCTAssertTrue(link.disconnected.isEmpty && ex.sessions.count == 1 && ex.sessions[0].ready, "\(peerNow)")
+        }
+    }
+}
+
+/// Decision 5: the per-session state a peer controls is bounded without throttling an honest exchange.
+final class ExchangeStateTests: XCTestCase {
+    let now: Int64 = 1_792_195_200_000
+    let link = Recorder()
+
+    /// [n] posts held by a source engine, and their IDs.
+    private func store(_ n: Int) throws -> (MeshEngine, [String]) {
+        let a = try Author(keys: SecretKeys(nostr: key(3), atproto: key(4), plc: key(5)), pdsEndpoint: "https://pds.invalid")
+        let engine = MeshEngine(clockConfidence: .trusted)
+        var repo = RepositoryState()
+        let ids = try (0..<n).map { i -> String in
+            let p = try a.createPost("投稿\(i)", nowMillis: now + Int64(i), previous: repo)
+            repo = p.repository
+            return try engine.originate(p.event, nowMillis: now, elapsedMillis: 0).event.id
+        }
+        return (engine, ids)
+    }
+    /// The smallest nonce: the exchange under test is side 1 and does not start a reconciliation.
+    private func open(_ ex: Exchange, credit: Int = 4096) throws {
+        ex.connected(link, "p", node: nil)
+        ex.message(link, "p", try Messages.encode(.hello(nonce: [0, 0, 0, 0, 0, 0, 0, 1], maxBundleBytes: 65536, routes: 3, initialCredit: credit,
+                                                         maxMessageBytes: 16384, extensions: [])))
+    }
+    private func offer(_ ex: Exchange, _ ids: [String]) throws { ex.message(link, "p", try Messages.encode(.inventory(ids: try ids.map { try unhex($0, 32) }))) }
+    private func openWants(_ ex: Exchange) -> Int { ex.sessions[0].requests.values.reduce(0) { $0 + $1.count } }
+
+    func testOfferBeyondTheCapLeavesTheCapOpenAndTransfersStillComplete() throws {
+        let (source, ids) = try store(5)
+        let sink = MeshEngine(clockConfidence: .trusted)
+        let ex = Exchange(engine: sink, now: { self.now }, elapsed: { 0 }, maxOpenWants: 2)
+        try open(ex)
+        try offer(ex, ids)
+        XCTAssertEqual(openWants(ex), 2)
+        try offer(ex, ids)
+        XCTAssertEqual(openWants(ex), 2)
+        let (r, wanted) = try XCTUnwrap(ex.sessions[0].requests.first { !$0.value.isEmpty })
+        let id = try XCTUnwrap(wanted.first)
+        let bytes = try XCTUnwrap(source.forward(id, nowMillis: now, elapsedMillis: 0))
+        ex.message(link, "p", try Messages.encode(.begin(transferId: 0, requestId: r, target: try unhex(id, 32), length: bytes.count, fragment: bytes)))
+        XCTAssertEqual(sink.entries().map(\.event.id), [id])
+        XCTAssertTrue(link.disconnected.isEmpty && ex.sessions.count == 1)
+    }
+
+    func testNeedSetStopsAtTheCap() throws {
+        let theirs = try (0..<50).map { try Negentropy.Item(timestamp: 1_700_000_000 + Int64($0), id: sha256([UInt8($0)])) }
+        let initiator = try Negentropy([], frameSizeLimit: 4096, needLimit: 7), responder = try Negentropy(theirs, frameSizeLimit: 4096)
+        var msg: [UInt8]? = initiator.initiate()
+        while let m = msg { msg = try initiator.reconcile(try XCTUnwrap(responder.reconcile(m))) }
+        XCTAssertEqual(initiator.needIds.count, 7)
+    }
+
+    func testPeerThatFillsTheCapAndNeverDeliversIsDropped() throws {
+        let (_, ids) = try store(5)
+        var clock: Int64 = 0
+        let ex = Exchange(engine: MeshEngine(clockConfidence: .trusted), now: { self.now }, elapsed: { clock }, maxOpenWants: 2)
+        try open(ex)
+        try offer(ex, ids)
+        clock = 60_000
+        try offer(ex, ids) // later offers never reset the clock
+        ex.dropStale()
+        XCTAssertTrue(link.disconnected.isEmpty)
+        clock = Exchange.transferTimeoutMs + 1
+        ex.dropStale()
+        XCTAssertEqual(link.disconnected, ["p"])
+    }
+
+    func testWantForAnAlreadyQueuedIdIsClosedAndQueuedOnce() throws {
+        let (source, ids) = try store(2)
+        let ex = Exchange(engine: source, now: { self.now }, elapsed: { 0 })
+        try open(ex, credit: 0) // the first transfer waits for CREDIT, so the second stays queued
+        ex.message(link, "p", try Messages.encode(.want(requestId: 1, ids: try ids.map { try unhex($0, 32) })))
+        let queued = ex.sessions[0].queue.map(\.0)
+        XCTAssertEqual(queued.count, 1)
+        link.sent.removeAll()
+        ex.message(link, "p", try Messages.encode(.want(requestId: 2, ids: [try unhex(queued[0], 32)])))
+        XCTAssertEqual(ex.sessions[0].queue.map(\.0), queued)
+        XCTAssertEqual(link.sent.map { try? Messages.decode($0) }, [.result(target: .event(side: ex.sessions[0].peerSide, requestId: 2, id: try unhex(queued[0], 32)),
+                                                                          code: Messages.resultUnavailable, reason: Messages.reasonNone)])
+    }
 }
 
 final class EncryptedStoreTests: XCTestCase {
@@ -310,10 +457,11 @@ final class EncryptedStoreTests: XCTestCase {
     func testStateSealedWithLegacyAadStillOpens() throws {
         let key = SymmetricKey(size: .bits256)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file) }
+        defer { for suffix in ["", ".db", ".db-journal"] { try? FileManager.default.removeItem(atPath: file.path + suffix) } }
         let store = EncryptedStore(file: file, key: { key })
         let state = DiskState(keys: SecretKeys.generate(), pdsEndpoint: "https://pds.invalid")
-        try store.save(state, [], bootTime: nil)
+        XCTAssertNil(try store.load())
+        try store.save(state, [])
         let current = try Data(contentsOf: file)
         let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: current.dropFirst()), using: key, authenticating: Data("dev.jisaku.mosimo.state.v1".utf8))
         try (Data([1]) + AES.GCM.seal(plain, using: key, authenticating: Data("dev.oriom.mosimo.state.v1".utf8)).combined!).write(to: file)
@@ -327,9 +475,15 @@ final class Loopback: Link {
     let name = "loop"
     var ends = [(String, Exchange)]()
     private var queue = [(String, [UInt8])]()
+    /// Every message sent, with the sending end.
+    var sent = [(String, [UInt8])]()
     func start(node: String, listener: LinkListener) {}
     func stop() {}
-    func send(_ peer: String, _ message: [UInt8]) -> Bool { queue.append((peer, message)); return true }
+    func send(_ peer: String, _ message: [UInt8]) -> Bool { queue.append((peer, message)); sent.append((peer, message)); return true }
+    /// Event IDs (hex) that end [from] asked for in WANTs.
+    func wanted(by from: String) -> Set<String> {
+        Set(sent.filter { $0.0 == from }.flatMap { m -> [String] in if case let .want(_, ids)? = try? Messages.decode(m.1) { return ids.map(hex) }; return [] })
+    }
     func queued(_ peer: String) -> Int { 0 }
     func disconnect(_ peer: String) { XCTFail("disconnected \(peer)") }
     func synced(_ peer: String) {}

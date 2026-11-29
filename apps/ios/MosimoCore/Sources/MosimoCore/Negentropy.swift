@@ -4,6 +4,8 @@ import Foundation
 /// `RECONCILE` payload. One instance holds one side's candidate set for one reconciliation. The initiator calls
 /// [initiate] and then [reconcile] on each reply until it returns nil; the responder calls [reconcile] on each
 /// query. [frameSizeLimit] bounds one message (0 = unlimited); each `RECONCILE` must still fit the peer's limit.
+/// [needLimit] caps [needIds]: the peer decides how many IDs it lists, so collecting stops there while the
+/// reconciliation itself runs to its normal end; the rest is found again by a later reconciliation.
 public final class Negentropy {
     public static let protocolVersion: UInt8 = 0x61
     public static let idSize = 32
@@ -24,7 +26,7 @@ public final class Negentropy {
     private struct Bound { let timestamp: Int64; let prefix: [UInt8] }
 
     private let items: [Item]
-    private let frameSizeLimit: Int
+    private let frameSizeLimit: Int, needLimit: Int
     private var isInitiator = false
     private var have = [[UInt8]]()
     private var need = [[UInt8]]()
@@ -36,14 +38,14 @@ public final class Negentropy {
     /// IDs only the peer holds.
     public var needIds: [[UInt8]] { need }
 
-    public init(_ items: [Item], frameSizeLimit: Int = 0) throws {
+    public init(_ items: [Item], frameSizeLimit: Int = 0, needLimit: Int = .max) throws {
         try require(frameSizeLimit == 0 || frameSizeLimit >= 512, "Frame size limit too small")
         let sorted = items.sorted { Self.compare($0.timestamp, $0.id, $1.timestamp, $1.id) < 0 }
         for i in sorted.indices.dropFirst() {
             try require(Self.compare(sorted[i - 1].timestamp, sorted[i - 1].id, sorted[i].timestamp, sorted[i].id) != 0, "Duplicate item")
         }
         self.items = sorted
-        self.frameSizeLimit = frameSizeLimit
+        self.frameSizeLimit = frameSizeLimit; self.needLimit = needLimit
     }
 
     public func initiate() -> [UInt8] {
@@ -100,7 +102,7 @@ public final class Negentropy {
                 if isInitiator {
                     skip = true
                     for i in lower..<upper where theirs.removeValue(forKey: items[i].id) == nil { have.append(items[i].id) }
-                    need += theirOrder.filter { theirs[$0] != nil }
+                    need += theirOrder.filter { theirs[$0] != nil }.prefix(max(needLimit - need.count, 0))
                 } else {
                     doSkip()
                     var ids = [UInt8]()

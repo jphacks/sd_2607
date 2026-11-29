@@ -138,13 +138,15 @@ private struct AnnotationItem: View {
     }
 }
 
-/// 「確認した N」「補足する」「訂正を投稿」 for a user post; publishes #annotation posts, with origin when a fix exists.
+/// 「確認した N」「補足する」「訂正を投稿」 for a user post; publishes #annotation posts, with origin only when the user turned it on.
 struct AnnotationActions: View {
     let target: PostView
     let annotations: [PostView]
     @EnvironmentObject private var mesh: MeshCoordinator
     @EnvironmentObject private var location: LocationRepository
     @AppStorage("termsAccepted") private var termsAccepted = false
+    /// Terms §5: location goes out only when the user chooses it; off by default, remembered, shared by all three actions.
+    @AppStorage("annotationLocation") private var attachLocation = false
     @State private var sent = false
     @State private var writing: Relation?
     @State private var text = ""
@@ -154,7 +156,7 @@ struct AnnotationActions: View {
     var body: some View {
         let endorsed = endorsers(annotations)
         let mine = sent || endorsed.contains(mesh.state.did) || endorsed.contains(mesh.state.publicKey)
-        HStack(spacing: 8) {
+        FlowLayout(spacing: 8) {
             action("確認した \(endorsed.count)", "checkmark", Mosimo.safe, enabled: !mine) {
                 agreed {
                     sent = true
@@ -163,6 +165,12 @@ struct AnnotationActions: View {
             }
             action("補足する", "pencil", Mosimo.textSecondary) { agreed { text = ""; writing = .supplement } }
             action("訂正を投稿", "flag", Mosimo.textSecondary) { agreed { text = ""; writing = .correction } }
+            // A switch drawn as a chip so it fits every timeline card; its state is visible wherever the actions are.
+            action("現在地を付ける", attachLocation ? "location.fill" : "location.slash", attachLocation ? Mosimo.info : Mosimo.textTertiary) {
+                attachLocation.toggle()
+            }
+            .accessibilityLabel("現在地を付ける").accessibilityAddTraits(.isToggle).accessibilityValue(attachLocation ? "オン" : "オフ")
+            .accessibilityIdentifier("annotation.location")
         }
         // The pending action runs after the sheet is gone; the sheet has its own host so the alert below is free to present.
         .background {
@@ -190,7 +198,7 @@ struct AnnotationActions: View {
     private func send(_ relation: Relation, _ body: String) {
         guard let annotation = try? Extensions.annotation(relation, targetEventId: target.id) else { return }
         var ext = [annotation]
-        if let fix = location.location {
+        if attachLocation, let fix = location.location {
             ext.append(Extensions.origin(Origin(lat: micro(fix.coordinate.latitude), lon: micro(fix.coordinate.longitude),
                                                 acc: fix.horizontalAccuracy >= 0 ? Int64((fix.horizontalAccuracy * 1000).rounded()) : nil)))
         }

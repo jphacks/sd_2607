@@ -1,6 +1,5 @@
 import CoreBluetooth
 import Foundation
-import MosimoCore
 import os
 
 /// What a node advertises (mesh §3.1 + mesh.adv §1): Android/ESP32 put an 8-byte node id, flags and optionally the

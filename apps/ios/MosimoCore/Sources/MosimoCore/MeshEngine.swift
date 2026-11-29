@@ -79,14 +79,18 @@ public final class MeshEngine {
     }
 
     /// Without a monotonic downtime (reboot) the wall-clock gap counts as residence; a clock going backwards counts as zero.
+    /// [ageMillis] is the age saved separately ([age]) for bytes stored once; nil takes the age inside [bytes] (a [checkpoint]
+    /// snapshot). Both give the same result for the same age.
     @discardableResult
-    public func restore(_ bytes: [UInt8], receivedAtMillis: Int64, nowMillis: Int64, elapsedMillis: Int64, downtimeMillis: Int64? = nil) throws -> StoredBundle? {
+    public func restore(_ bytes: [UInt8], receivedAtMillis: Int64, nowMillis: Int64, elapsedMillis: Int64, downtimeMillis: Int64? = nil,
+                        ageMillis: Int64? = nil) throws -> StoredBundle? {
         var bundle = try parse(bytes, saved: true)
         guard let age = bundle.age else { throw CoreError("missing bundle age") }
         try require(downtimeMillis == nil || downtimeMillis! >= 0)
+        try require(ageMillis == nil || ageMillis! >= 0)
         // ponytail: an untrusted wall clock may under-count reboot downtime; maxResidence still bounds uptime.
         let downtime = downtimeMillis ?? positiveDifference(nowMillis, receivedAtMillis)
-        bundle.setAge(saturatedAdd(age, UInt64(downtime)))
+        bundle.setAge(saturatedAdd(ageMillis.map { UInt64($0) } ?? age, UInt64(downtime)))
         // Expired entries remain available to the relay backlog, but never to mesh forwarding.
         return try insert(bundle.marshal(), nowMillis, elapsedMillis, applyRateLimit: false, restoring: true)
     }
@@ -105,6 +109,9 @@ public final class MeshEngine {
         guard clockConfidence == .trusted, let expiry = AtRepository.deliveryExpiresAt(event) else { return .unknown }
         return expiry.epochMillis > nowMillis ? .withinDeadline : .expired
     }
+
+    /// Accumulated monotonic age of [entry] now; with its unchanged bytes, what [restore] needs to resume it.
+    func age(_ entry: StoredBundle, elapsedMillis: Int64) throws -> Int64 { Int64(clamping: try currentAge(entry, elapsedMillis)) }
 
     /// Snapshot accumulated monotonic age without modifying the stored original or signed event.
     public func checkpoint(_ entry: StoredBundle, nowMillis: Int64, elapsedMillis: Int64) throws -> StoredBundle {

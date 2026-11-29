@@ -52,9 +52,6 @@ extension PostView {
     var publicLabel: String { ext.jma?.title ?? bsafLabel(ext.bsaf?.type) }
     /// The confirmed sender name (attest.chain §4.3): shown only when the chain is confirmed now and the leaf may name itself.
     var senderName: String? { chain.flatMap { $0.identity && $0.confirmedNow ? $0.name : nil } }
-    /// The post's own chain, confirmed now, ends in an importer authorized for its (Bot, type) (importer §3). Decided from
-    /// the post alone, so relay, mesh and import show the same verdict; `publicAuthorization` is only the import-time record.
-    var importerAuthorized: Bool { chain.map { $0.confirmedNow && $0.importAuthorized } == true }
 
     /// #priority colors: 3 urgent → danger, 2 important → warning, else neutral. Unauthorized is capped at 1 by protocol.
     var priorityColor: Color {
@@ -162,6 +159,11 @@ func micro(_ degrees: Double) -> Int64 { Int64((degrees * 1e6).rounded()) }
 /// Our own post extension, not an official dev.jisaku.mosimo type (core §10.3; apps/lexicons/dev/jisaku/bosai/connectivity.json):
 /// whether the OS has a network now. Every post this app publishes passes it explicitly.
 func connectivity(online: Bool) -> [String: Cbor] { ["$type": .text("dev.jisaku.bosai.connectivity"), "online": .bool(online)] }
+
+extension TrustSource {
+    /// importer §3.2, jma §12: the Bot DID, or the feed's source name.
+    var label: String { feed ? feedName(name, origin) : name }
+}
 
 /// Annotation posts keyed by target event id.
 func annotationsByTarget(_ posts: [PostView]) -> [String: [PostView]] {

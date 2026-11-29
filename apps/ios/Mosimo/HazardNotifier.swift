@@ -1,3 +1,4 @@
+import Combine
 import CoreLocation
 import MosimoCore
 import UserNotifications
@@ -30,6 +31,7 @@ final class HazardNotifier: NSObject, ObservableObject, UNUserNotificationCenter
     /// The shown notification's text, kept while later alerts are folded into it.
     private var batchText: (title: String, body: String)?
     private var lastPosts = [PostView](), lastMe: String?
+    private var snapshots: AnyCancellable?
 
     private override init() {
         let d = UserDefaults.standard
@@ -39,6 +41,9 @@ final class HazardNotifier: NSObject, ObservableObject, UNUserNotificationCenter
         super.init()
         center.delegate = self
         refreshStatus()
+        // The coordinator rebuilds its snapshot every second; only a changed post list can bring a notification due.
+        snapshots = MeshCoordinator.shared.$state.removeDuplicates { $0.posts == $1.posts }
+            .sink { [weak self] s in self?.check(s.posts, me: s.publicKey.isEmpty ? nil : s.publicKey) }
     }
 
     var granted: Bool { [.authorized, .provisional, .ephemeral].contains(status) }
@@ -74,9 +79,13 @@ final class HazardNotifier: NSObject, ObservableObject, UNUserNotificationCenter
     func check(_ posts: [PostView], me: String?) {
         lastPosts = posts; lastMe = me
         let now = MeshCoordinator.now()
-        let due = HazardAlerts.due(posts.map { HazardAlerts.Candidate(id: $0.id, pubkey: $0.pubkey, createdAt: $0.createdAt, official: $0.officialHazard,
-                                                                      danger: $0.category == .danger, importAuthorized: $0.importerAuthorized, ext: $0.ext) },
-                                   me: me, here: here(), nowSeconds: now / 1000, notified: Set(notified.keys))
+        let annotations = annotationsByTarget(posts)
+        let due = HazardAlerts.due(posts.map { p in
+            let endorsements = (annotations[p.id] ?? []).filter { $0.ext.annotation?.relation == .endorsement }.map { (pubkey: $0.pubkey, did: $0.did) }
+            return HazardAlerts.Candidate(id: p.id, pubkey: p.pubkey, createdAt: p.createdAt, official: p.officialHazard, danger: p.category == .danger,
+                                          importAuthorized: p.importerAuthorized, confirmed: p.chain?.confirmedNow == true,
+                                          endorsers: HazardAlerts.independentEndorsers(endorsements, author: p.pubkey, authorDid: p.did, me: me), ext: p.ext)
+        }, me: me, here: here(), nowSeconds: now / 1000, notified: Set(notified.keys))
         guard !due.isEmpty else { return }
         // Switched-off genres, a refused permission and re-posts whose group (public §8.1) already had a post at least as severe
         // notified are recorded without showing; while the permission is still being read, switched-on genres are left for later.

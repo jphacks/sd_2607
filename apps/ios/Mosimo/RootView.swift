@@ -1,3 +1,4 @@
+import MosimoCore
 import SwiftUI
 
 struct RootView: View {

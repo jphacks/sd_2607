@@ -1,3 +1,4 @@
+import MosimoCore
 import SwiftUI
 
 private let maxDetail = 140

@@ -21,11 +21,13 @@ final class HazardAlertsTests: XCTestCase {
         ext.jma = jma
         return HazardAlerts.Candidate(id: id, pubkey: pubkey, createdAt: now - age, official: official, ext: ext)
     }
-    func danger(_ id: String, age: Int64 = 60, official: Bool = false, danger: Bool = true, origin: GeoPoint? = nil, areas: [Area] = []) -> HazardAlerts.Candidate {
+    func danger(_ id: String, age: Int64 = 60, official: Bool = false, danger: Bool = true, origin: GeoPoint? = nil, areas: [Area] = [],
+                confirmed: Bool = false, endorsers: Int = 1) -> HazardAlerts.Candidate {
         var ext = PostExtensions()
         ext.origin = origin.map { Origin(lat: Int64(($0.lat * 1e6).rounded()), lon: Int64(($0.lng * 1e6).rounded())) }
         ext.areas = areas
-        return HazardAlerts.Candidate(id: id, pubkey: "other", createdAt: now - age, official: official, danger: danger, ext: ext)
+        return HazardAlerts.Candidate(id: id, pubkey: "other", createdAt: now - age, official: official, danger: danger, confirmed: confirmed,
+                                      endorsers: endorsers, ext: ext)
     }
     func due(_ posts: [HazardAlerts.Candidate], here: GeoPoint? = nil, notified: Set<String> = []) -> [String] {
         HazardAlerts.due(posts, me: "me", here: here, nowSeconds: now, notified: notified).map(\.post.id)
@@ -99,7 +101,7 @@ final class HazardAlertsTests: XCTestCase {
         XCTAssertEqual(due([danger("a", origin: near)], here: tokyo), ["a"])
         XCTAssertEqual(HazardAlerts.due([danger("a", origin: near)], me: nil, here: tokyo, nowSeconds: now, notified: []).first?.genre, .nearbyDanger)
         XCTAssertEqual(due([danger("a", origin: far)], here: tokyo), [])
-        // Area: containing here, or an element's centre within 2 km.
+        // Area: its nearest edge within 2 km (0 when here is inside).
         XCTAssertEqual(due([danger("a", origin: far, areas: [circle])], here: GeoPoint(lat: 35.75, lng: 139.767)), ["a"])
         XCTAssertEqual(due([danger("a", areas: [Area(regions: [.circle(lat: 35_695_000, lon: 139_767_000, r: 100_000)], approximation: false)])], here: tokyo), ["a"])
         XCTAssertEqual(due([danger("a", areas: [Area(regions: [.circle(lat: 35_705_000, lon: 139_767_000, r: 100_000)], approximation: false)])], here: tokyo), [])
@@ -114,6 +116,40 @@ final class HazardAlertsTests: XCTestCase {
         official = HazardAlerts.Candidate(id: "b", pubkey: "other", createdAt: official.createdAt, official: true, danger: true,
                                           ext: { var e = official.ext; e.origin = Origin(lat: 35_695_000, lon: 139_767_000); return e }())
         XCTAssertEqual(due([official], here: tokyo), [])
+    }
+
+    /// An area counts by its nearest edge, as on Android (same Sendai fix and circle as Android's HazardAlertsTest): outside
+    /// it, with the centre farther than 2 km, the report is near when the edge is within 2 km.
+    func testNearbyDangerMeasuresToTheNearestEdge() {
+        let sendai = GeoPoint(lat: 38.268, lng: 140.869)
+        func area(_ id: String, _ region: Region) -> HazardAlerts.Candidate { danger(id, areas: [Area(regions: [region], approximation: false)]) }
+        // A 1 km circle 2.9 km away is 1.9 km from its edge; with 0.5 km, 2.4 km.
+        XCTAssertEqual(due([area("c", .circle(lat: 38_294_000, lon: 140_869_000, r: 1_000_000))], here: sendai), ["c"])
+        XCTAssertEqual(due([area("c", .circle(lat: 38_294_000, lon: 140_869_000, r: 500_000))], here: sendai), [])
+        // xnu1v, the cell north of the fix's xnu1t: edge ≈ 0.9 km, centre ≈ 3.4 km. xnu4j further north: edge ≈ 5.8 km.
+        XCTAssertEqual(due([area("g", .geohash("xnu1v"))], here: sendai), ["g"])
+        XCTAssertEqual(due([area("g", .geohash("xnu4j"))], here: sendai), [])
+        XCTAssertEqual(HazardAlerts.regionsDistanceMeters([.geohash("xnu1t")], sendai), 0)
+        XCTAssertEqual(HazardAlerts.regionsDistanceMeters([.geohash("xnu1v")], sendai)!, 930, accuracy: 10)
+        XCTAssertNil(HazardAlerts.regionsDistanceMeters([], sendai))
+    }
+
+    /// Without a confirmed chain a danger report needs an independent endorsement, and a wide declared area does not reach
+    /// everyone inside it; the origin still counts. A confirmed sender needs neither.
+    func testNearbyDangerNeedsEndorsementAndSmallArea() {
+        let near = GeoPoint(lat: 35.695, lng: 139.767)
+        XCTAssertEqual(due([danger("a", origin: near, endorsers: 0)], here: tokyo), [])
+        XCTAssertEqual(due([danger("a", origin: near, confirmed: true, endorsers: 0)], here: tokyo), ["a"])
+        let wide = Area(regions: [.circle(lat: 35_681_000, lon: 139_767_000, r: 10_001_000)], approximation: false)
+        let bigCell = Area(regions: [.geohash("xn7")], approximation: true), smallCell = Area(regions: [.geohash("xn76u")], approximation: true)
+        XCTAssertEqual(due([danger("a", areas: [wide]), danger("b", areas: [bigCell])], here: tokyo), [])
+        XCTAssertEqual(due([danger("a", areas: [wide], confirmed: true), danger("b", areas: [bigCell], confirmed: true)], here: tokyo), ["a", "b"])
+        XCTAssertEqual(due([danger("a", origin: near, areas: [wide]), danger("b", areas: [smallCell])], here: tokyo), ["a", "b"])
+        XCTAssertTrue(HazardAlerts.small(circle.regions[0]))
+        // The author (by key or DID), this device and repeat endorsers do not count.
+        let e: [(pubkey: String, did: String?)] = [("author", nil), ("alt", "did:author"), ("me", "did:me"), ("x", "did:x"), ("x2", "did:x"), ("y", nil)]
+        XCTAssertEqual(HazardAlerts.independentEndorsers(e, author: "author", authorDid: "did:author", me: "me"), 2)
+        XCTAssertEqual(HazardAlerts.independentEndorsers(Array(e.prefix(3)), author: "author", authorDid: "did:author", me: "me"), 0)
     }
 
     func testSupersededSeriesIsNotNotified() {

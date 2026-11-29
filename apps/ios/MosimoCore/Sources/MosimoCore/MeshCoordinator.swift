@@ -1,16 +1,48 @@
 import CoreBluetooth
 import CryptoKit
 import Foundation
-import MosimoCore
 import Network
 import os
 import Security
 
+/// What the host app decides about its node; passed once to [MeshCoordinator.configure].
+public struct MeshConfig {
+    /// The PDS of this install's identity (pds). Saved with the keys on first launch; a later value does not change an install.
+    public var pdsEndpoint: String
+    /// The PLC directory where DIDs are checked and, if [allowRegistration], registered (PDS §6).
+    public var plcDirectory: URL
+    /// Register our own DID genesis operation and those carried over the mesh with [plcDirectory].
+    public var allowRegistration: Bool
+    /// The public-information trust config (JSON, attest §3), and a development-only one merged into it; nil for none.
+    public var trust: String?, testTrust: String?
+    /// Base64 word list that blocks posting and display (ContentFilter); nil blocks nothing.
+    public var blockedWords: String?
+    /// The relay the public information is downloaded from.
+    public var publicRelay: String
+    /// DEBUG `-mosimo.test.post`: the app's own extensions for that lab post, given whether a network is up.
+    public var labPostExtensions: (Bool) -> [[String: Cbor]]
+
+    public init(pdsEndpoint: String, plcDirectory: URL, allowRegistration: Bool, trust: String?, testTrust: String? = nil, blockedWords: String? = nil,
+                publicRelay: String = PublicDownload.pdsRelay, labPostExtensions: @escaping (Bool) -> [[String: Cbor]] = { _ in [] }) {
+        self.pdsEndpoint = pdsEndpoint; self.plcDirectory = plcDirectory; self.allowRegistration = allowRegistration
+        self.trust = trust; self.testTrust = testTrust; self.blockedWords = blockedWords; self.publicRelay = publicRelay
+        self.labPostExtensions = labPostExtensions
+    }
+}
+
 /// SDK entry point, the single serialized owner of mesh, relay and disk state (main actor; Android uses one actor coroutine).
 @MainActor
-final class MeshCoordinator: ObservableObject, LinkListener {
-    static let shared = MeshCoordinator()
-    @Published private(set) var state = MeshState() {
+public final class MeshCoordinator: ObservableObject, LinkListener {
+    /// The one coordinator of this process, made by [configure].
+    public private(set) static var shared: MeshCoordinator!
+    /// Creates [shared] on the first call, at every launch (a Core Bluetooth background relaunch too); later calls return it.
+    @discardableResult
+    public static func configure(_ config: MeshConfig) -> MeshCoordinator {
+        if let shared { return shared }
+        shared = MeshCoordinator(config)
+        return shared
+    }
+    @Published public private(set) var state = MeshState() {
         didSet {
             #if DEBUG
             if state.publicStatus != oldValue.publicStatus { print("[public] \(state.publicStatus)") }
@@ -20,15 +52,12 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     }
 
     /// User switch 「オフライン中継を有効にする」; persisted, resumes on launch.
-    var relayEnabled: Bool {
+    public var relayEnabled: Bool {
         get { defaults.object(forKey: "meshEnabled") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "meshEnabled") }
     }
 
-    // TODO(undecided): no production PDS/PLC policy is selected; same values as the Android manifest metadata.
-    private let pds = "https://pds.oriom.dev"
-    private let plcDirectory = URL(string: "https://plc.directory")!
-    private let allowRegistration = true
+    private let config: MeshConfig
     private static let rejectDeferMillis: Int64 = 10 * 60_000
 
     private let log = Logger(subsystem: "dev.jisaku.mosimo", category: "Mesh")
@@ -72,8 +101,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
             try self.persist(); self.drainRelay()
             if entry.event.kind == 1 { self.received(online: false) }
         },
-        timeHint: { [weak self] in self?.timeHint() }, onTimeHint: { [weak self] peer, delta, confidence in self?.noteSkew(peer, delta, confidence) },
-        skip: { [weak self] in self?.moderation.skip($0) ?? false })
+        timeHint: { [weak self] in self?.timeHint() }, onTimeHint: { [weak self] peer, delta, confidence in self?.noteSkew(peer, delta, confidence) })
     private var lastSync: Int64 = 0
     private var blocked: [String] { disk?.blockedPubkeys ?? [] }
     // ponytail: in-memory only; apps that need it across restarts persist their own delivery status.
@@ -96,7 +124,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     /// A node seen by a radio within this long counts as nearby.
     private static let nearbySeconds: Double = 60
     private var hideExpired: Bool { defaults.object(forKey: "hideExpired") as? Bool ?? true }
-    private let filter = ContentFilter(base64: Bundle.main.url(forResource: "blocked-words", withExtension: "b64").flatMap { try? String(contentsOf: $0, encoding: .utf8) })
+    private let filter: ContentFilter
     private let bootTime = MeshCoordinator.kernelBootTime()
     private var timer: Timer?
     private let pathMonitor = NWPathMonitor()
@@ -141,7 +169,9 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     private var proxyNext = [String: (Int, Int64)]()
     private var proxyBusy = false
 
-    private init() {
+    private init(_ config: MeshConfig) {
+        self.config = config
+        filter = ContentFilter(base64: config.blockedWords)
         #if DEBUG
         setvbuf(stdout, nil, _IOLBF, 0) // a piped console (devicectl --console) is otherwise block-buffered
         #endif
@@ -150,6 +180,8 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         // Author block (mesh §10, by Nostr key): such events never enter the store, so they are never advertised or relayed either.
         // Stopped targets (deleted by their author, or reported enough) are refused too (delete §3, report §2).
         engine.admit = { [unowned self] e in !blocked.contains(e.pubkey) && !moderation.stopped(e) }
+        // Reports never stop what this device shows as official (SenderVerification: chain confirmed now).
+        moderation.official = { [unowned self] e in chainOf(e)?.confirmedNow == true }
         engine.suppressed = { [unowned self] e in moderation.stopped(e) || chainOf(e)?.revocation == .revoked }
         // Sorting asks for this often; chain checks are memoized per event until the chain cache is invalidated.
         engine.priority = { [unowned self] e in
@@ -191,8 +223,8 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         do {
             var saved: DiskState
             if let loaded = try store.load() { saved = loaded } else {
-                saved = DiskState(keys: SecretKeys.generate(), pdsEndpoint: pds)
-                try store.save(saved, [], bootTime: bootTime)
+                saved = DiskState(keys: SecretKeys.generate(), pdsEndpoint: config.pdsEndpoint)
+                try store.save(saved, [])
             }
             #if DEBUG
             // Lab-only: `-mosimo.test.relays wss://a,wss://b` replaces the relay list so test posts reach only those relays.
@@ -206,7 +238,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
             var lost = 0
             for b in saved.bundles {
                 do { try engine.restore(b.bytes, receivedAtMillis: b.receivedAtMillis, nowMillis: wall, elapsedMillis: monotonic,
-                                        downtimeMillis: b.downtime(currentBoot: bootTime, elapsed: monotonic)) }
+                                        downtimeMillis: b.downtime(currentBoot: bootTime, elapsed: monotonic), ageMillis: b.ageMillis) }
                 catch is BlockedAuthor {} catch { lost += 1 }
             }
             if lost > 0 { note("保存済み Bundle \(lost) 件を読めず破棄") }
@@ -247,7 +279,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
 
     // MARK: clocks
 
-    nonisolated static func now() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+    public nonisolated static func now() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
     /// Monotonic, includes sleep (Android elapsedRealtime).
     nonisolated static func elapsed() -> Int64 { Int64(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1_000_000) }
     /// Kernel boot time identifies one boot, like Android's BOOT_COUNT for saved monotonic stamps.
@@ -268,15 +300,15 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         state.diagnostics = Array((state.diagnostics + [text]).suffix(16))
     }
     private func issue(_ text: String) { state.error = text; note(text) }
-    func clearError() { state.error = nil }
-    func reportError(_ text: String) { issue(String(text.prefix(160))) }
+    public func clearError() { state.error = nil }
+    public func reportError(_ text: String) { issue(String(text.prefix(160))) }
 
     // MARK: LinkListener (links hop to the main queue before calling these)
 
-    nonisolated func onConnected(_ link: Link, _ peer: String, node: String?) {
+    public nonisolated func onConnected(_ link: Link, _ peer: String, node: String?) {
         MainActor.assumeIsolated { if running { exchange.connected(link, peer, node: node) } else { link.disconnect(peer) }; refresh() }
     }
-    nonisolated func onMessage(_ link: Link, _ peer: String, _ message: [UInt8]) {
+    public nonisolated func onMessage(_ link: Link, _ peer: String, _ message: [UInt8]) {
         MainActor.assumeIsolated {
             guard running else { return }
             exchange.message(link, peer, message)
@@ -284,10 +316,10 @@ final class MeshCoordinator: ObservableObject, LinkListener {
             refresh()
         }
     }
-    nonisolated func onDrained(_ link: Link, _ peer: String) {
+    public nonisolated func onDrained(_ link: Link, _ peer: String) {
         MainActor.assumeIsolated { if running { exchange.drained(link, peer) } }
     }
-    nonisolated func onDisconnected(_ link: Link, _ peer: String) {
+    public nonisolated func onDisconnected(_ link: Link, _ peer: String) {
         MainActor.assumeIsolated { exchange.disconnected(link, peer); refresh() }
     }
 
@@ -300,13 +332,13 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     // MARK: user actions
 
     /// Hides expired posts from the UI only; they stay stored and exported. Persisted.
-    func setHideExpired(_ value: Bool) {
+    public func setHideExpired(_ value: Bool) {
         defaults.set(value, forKey: "hideExpired")
         refresh()
     }
 
     /// Local operator policy, not clock synchronization or network consensus. Trusted from install until the user says otherwise.
-    func setClockConfidence(_ value: ClockConfidence) {
+    public func setClockConfidence(_ value: ClockConfidence) {
         defaults.set(value == .trusted, forKey: "clockTrusted")
         // A display-only download under the old clock must not throttle the authorized one.
         if engine.clockConfidence != value { cancelPublicDownload(); publicNext = 0; chainCache.removeAll(); priorityCache.removeAll() }
@@ -371,7 +403,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
 
     /// delete §1-2: asks for deletion of our own post with the commit of the repository without it. Other holders
     /// may keep copies; this is a request, not erasure.
-    func delete(_ eventId: String) {
+    public func delete(_ eventId: String) {
         defer { refresh() }
         guard !fatal, let me = author, var current = disk else { return }
         guard let target = engine.entries().first(where: { $0.event.id == eventId })?.event, target.pubkey == me.nostrPubkey else {
@@ -393,7 +425,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     }
 
     /// report §1: publishes a NIP-56 report of another author's post; [block] also blocks its key on this device.
-    func report(_ eventId: String, type: String, comment: String, block: Bool) {
+    public func report(_ eventId: String, type: String, comment: String, block: Bool) {
         defer { refresh() }
         guard !fatal, let me = author else { return }
         let held = engine.entries().first(where: { $0.event.id == eventId })?.event
@@ -417,7 +449,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     }
 
     /// [extensions]: official extension maps (see [Extensions]); [deliveryExpiresAtSeconds] defaults to 24 h.
-    func publish(_ text: String, extensions: [[String: Cbor]] = [], deliveryExpiresAtSeconds: Int64? = nil) {
+    public func publish(_ text: String, extensions: [[String: Cbor]] = [], deliveryExpiresAtSeconds: Int64? = nil) {
         defer { state.publishAttempt += 1; refresh() }
         do {
             guard !fatal, let author, var current = disk else { throw CoreError("not ready") }
@@ -445,7 +477,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text.utf8.count > 2000 { throw CoreError("Invalid text") }
     }
 
-    func addRelay(_ endpoint: String) {
+    public func addRelay(_ endpoint: String) {
         defer { refresh() }
         guard !fatal, var current = disk else { return }
         let value = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -460,7 +492,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         drainRelay()
     }
 
-    func removeRelay(_ endpoint: String) {
+    public func removeRelay(_ endpoint: String) {
         defer { refresh() }
         guard !fatal, var current = disk else { return }
         current.relays.removeAll { $0 == endpoint }
@@ -470,7 +502,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     }
 
     /// Hides one author's posts everywhere (mesh §10, by Nostr key); their device still relays other authors' posts to us.
-    func block(_ pubkey: String) {
+    public func block(_ pubkey: String) {
         defer { refresh() }
         guard !fatal, var current = disk, (try? unhex(pubkey, 32)) != nil, pubkey != author?.nostrPubkey,
               !current.blockedPubkeys.contains(pubkey), current.blockedPubkeys.count < DiskState.maxBlocked else { return }
@@ -481,7 +513,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         exchange.broadcastInventory()
     }
 
-    func unblock(_ pubkey: String) {
+    public func unblock(_ pubkey: String) {
         defer { refresh() }
         guard !fatal, var current = disk else { return }
         current.blockedPubkeys.removeAll { $0 == pubkey }
@@ -490,7 +522,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         note("ブロック解除 \(pubkey.prefix(8))")
     }
 
-    func setOnlineEnabled(_ enabled: Bool) {
+    public func setOnlineEnabled(_ enabled: Bool) {
         defer { refresh() }
         guard !fatal, var current = disk else { return }
         current.onlineEnabled = enabled
@@ -518,13 +550,13 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         return true
     }
 
-    func setOnlineForeground(_ visible: Bool) {
+    public func setOnlineForeground(_ visible: Bool) {
         foreground = visible
         if !onlineAllowed() { goOffline() } else { drainRelay(); requestPublic(manual: false) }
         refresh()
     }
 
-    func start() {
+    public func start() {
         defer { refresh() }
         guard !fatal, author != nil else {
             issue("発信者の初期化が完了していないため開始できません")
@@ -540,7 +572,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         drainRelay()
     }
 
-    func stop() { stopInternal(); refresh() }
+    public func stop() { stopInternal(); refresh() }
 
     private func stopInternal() {
         if dirty && !fatal { try? persist() }
@@ -554,8 +586,8 @@ final class MeshCoordinator: ObservableObject, LinkListener {
 
     /// The Bot/type and feed/origin/type entries selected for ingress by the shipped config, as shown in settings (roots are in
     /// `state.trustRoots`). A feed entry without a type selects every type of that feed (importer §1.3).
-    func trustSources() -> [TrustSource] {
-        guard let json = Self.trustAsset("mosimo-public-trust"), let n = try? Json.parse(json) else { return [] }
+    public func trustSources() -> [TrustSource] {
+        guard let json = config.trust, let n = try? Json.parse(json) else { return [] }
         var order = [TrustSource](), types = [String: [String]](), everyType = Set<String>()
         for s in n["selected"]?.array ?? [] {
             let feed = s["feed"]?.string
@@ -567,24 +599,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         return order.map { TrustSource(name: $0.name, feed: $0.feed, origin: $0.origin, types: everyType.contains($0.id) ? nil : types[$0.id] ?? []) }
     }
 
-    /// A trust config bundled with the app; Debug builds alone also bundle `mosimo-public-trust-test` (project.yml).
-    private static func trustAsset(_ name: String) -> String? {
-        Bundle.main.url(forResource: name, withExtension: "json").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-    }
     private static let trustChoicesKey = "publicTrustChoices"
-    private static let testTrustAsset = "mosimo-public-trust-test"
-
-    /// Public-information relay; a Debug build may point it at a local test relay (MOSIMO_TEST_PUBLIC_RELAY).
-    private static let publicRelay: String = {
-        #if DEBUG
-        if let relay = testSetting("MosimoTestPublicRelay") { return relay }
-        #endif
-        return PublicDownload.pdsRelay
-    }()
-
-    private static func testSetting(_ key: String) -> String? {
-        (Bundle.main.object(forInfoDictionaryKey: key) as? String).flatMap { $0.isEmpty ? nil : $0 }
-    }
 
     // MARK: state
 
@@ -597,7 +612,10 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         clean.revocations = revocations.all()
         let wall = Self.now(), monotonic = Self.elapsed()
         do {
-            try store.save(clean, try entries.map { try engine.checkpoint($0, nowMillis: wall, elapsedMillis: monotonic) }, bootTime: bootTime)
+            try store.save(clean, try entries.map {
+                (id: $0.event.id, bundle: SavedBundle(bytes: $0.bytes, receivedAtMillis: wall, savedElapsedMillis: monotonic, bootTime: bootTime,
+                                                      ageMillis: try engine.age($0, elapsedMillis: monotonic)))
+            })
             disk = clean; dirty = false
             seenAt = seenAt.filter { ids.contains($0.key) }
             advertiseSummary()
@@ -710,7 +728,6 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         s.forwardedTo = forwarded.mapValues(\.count)
         s.hideExpired = hideExpired
         // The snapshot is rebuilt every second; only a changed post list can bring a hazard notification due.
-        if s.posts != state.posts { HazardNotifier.shared.check(s.posts, me: author?.nostrPubkey) }
         if s != state { state = s }
     }
 
@@ -731,7 +748,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         #if DEBUG
         if let text = labPost {
             labPost = nil
-            publish("［安全］" + text, extensions: [Extensions.origin(Origin(lat: 35_681_236, lon: 139_767_125)), connectivity(online: up)],
+            publish("［安全］" + text, extensions: [Extensions.origin(Origin(lat: 35_681_236, lon: 139_767_125))] + config.labPostExtensions(up),
                     deliveryExpiresAtSeconds: Self.now() / 1000 + 3600)
         }
         #endif
@@ -754,10 +771,10 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         publicConfig = PublicIngress.Config()
         chainCache.removeAll(); priorityCache.removeAll()
         do {
-            guard let json = Self.trustAsset("mosimo-public-trust") else { throw CoreError("missing asset") }
+            guard let json = config.trust else { throw CoreError("missing asset") }
             let builtin = try PublicIngress.config(json)
             // Development builds alone ship the test-post root; release builds have no such resource.
-            let test = Self.trustAsset(Self.testTrustAsset).flatMap { try? PublicIngress.config($0) }
+            let test = config.testTrust.flatMap { try? PublicIngress.config($0) }
             (publicConfig, trustEntries) = PublicIngress.effective(builtin, test, trustChoices())
             state.publicStatus = "公的情報: 有効 root \(publicConfig.roots.filter(\.enabled).count) / 選択 Bot・フィード/type \(publicConfig.selected.count)（未設定は投入不可）"
         } catch {
@@ -772,11 +789,11 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         reloadPublicConfig()
         refresh()
     }
-    func setRootEnabled(_ pubkey: String, _ enabled: Bool) {
+    public func setRootEnabled(_ pubkey: String, _ enabled: Bool) {
         updateTrustChoices { c in var c = c; if enabled { c.disabled.remove(pubkey) } else { c.disabled.insert(pubkey) }; return c }
     }
     /// False when [key] is not a 64-hex public key; the root is then not added.
-    func addRoot(_ key: String, _ name: String) -> Bool {
+    public func addRoot(_ key: String, _ name: String) -> Bool {
         guard let hex = PublicIngress.rootKey(key) else { return false }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         updateTrustChoices { c in
@@ -786,7 +803,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         }
         return true
     }
-    func removeRoot(_ pubkey: String) {
+    public func removeRoot(_ pubkey: String) {
         updateTrustChoices { c in var c = c; c.added.removeAll { $0.pubkey == pubkey }; c.disabled.remove(pubkey); return c }
     }
 
@@ -796,7 +813,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
     }
 
     /// Pull-to-refresh; also auto-run on foreground, network change and clock trust.
-    func requestPublicInformation() { requestPublic(manual: true); refresh() }
+    public func requestPublicInformation() { requestPublic(manual: true); refresh() }
 
     /// Auto triggers skip guard failures silently; only a manual request explains them. An untrusted clock only blocks ingress.
     private func requestPublic(manual: Bool) {
@@ -812,13 +829,14 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         let config = publicConfig
         let confidence = engine.clockConfidence
         let held = revocations
+        let relay = self.config.publicRelay
         state.publicStatus = "PDS relay から priority-v1 取得中…"
         state.publicResults = []
         publicTask = Task.detached(priority: .utility) { [weak self] in
             // Network IO and crypto run off the main actor; results are applied back on it under the generation fence.
             let batch: Result<PublicDownload.Batch, Error>
             let since = MeshCoordinator.now() / 1000 - PublicDownload.ingressWindowSeconds
-            do { batch = .success(try await PublicDownload.fetch(token: generation, relay: MeshCoordinator.publicRelay, since: since)) } catch { batch = .failure(error) }
+            do { batch = .success(try await PublicDownload.fetch(token: generation, relay: relay, since: since)) } catch { batch = .failure(error) }
             if Task.isCancelled { return }
             let clock = PublicDownload.ingressClock(confidence, MeshCoordinator.now())
             // Decisions are made against the revocations held at request time; insertion re-checks them.
@@ -827,7 +845,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
             let finalDecisions = decisions
             await self?.completePublic(generation, batch, finalDecisions, clock == nil)
             guard case .success(let first) = batch else { return }
-            let pages = await PublicDownload.more(token: generation, first: first, relay: MeshCoordinator.publicRelay)
+            let pages = await PublicDownload.more(token: generation, first: first, relay: relay)
             await self?.completePages(generation, first, pages)
         }
         refresh()
@@ -873,7 +891,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
                             outcome = "認可・暗号化保存済み / priority \(receipt.priority)"
                         } catch { outcome = "通常 mesh 資源制限: \(error)" }
                     }
-                } else { outcome = (keepOnline(event, Self.publicRelay) ? "通常投稿として保持" : "保持済み・対象外") + " / 認可なし: \(decision.reason)" }
+                } else { outcome = (keepOnline(event, config.publicRelay) ? "通常投稿として保持" : "保持済み・対象外") + " / 認可なし: \(decision.reason)" }
                 reports.append("\(event.id.prefix(8)) \(outcome)\n\(decision.chain?.reason ?? decision.reason)")
             }
             state.publicStatus = publicSummary(result.fallback, imported, clockUnknown) + (result.events.count >= PublicDownload.limit ? " / 続きを取得中…" : "")
@@ -1095,7 +1113,7 @@ final class MeshCoordinator: ObservableObject, LinkListener {
         guard !registrationBusy, Self.elapsed() >= registrationRetryAt, let identity = author else { return }
         registrationBusy = true
         plcObservation = PlcObservation(genesisConfirmed: current.plcRegistered)
-        let directory = plcDirectory, did = identity.did, op = identity.initialOperationJson, previously = current.plcRegistered, allow = allowRegistration
+        let directory = config.plcDirectory, did = identity.did, op = identity.initialOperationJson, previously = current.plcRegistered, allow = config.allowRegistration
         Task { [weak self] in
             let result = await PlcDirectory.check(directory: directory, did: did, genesisJson: op, previouslyConfirmed: previously, allowRegistration: allow)
             guard let self else { return }
@@ -1133,13 +1151,13 @@ final class MeshCoordinator: ObservableObject, LinkListener {
 
     /// Online nodes submit received genesis operations unchanged; PlcDirectory.check never POSTs over an existing log.
     private func proxyRegister() {
-        guard !fatal, allowRegistration, !proxyBusy, network else { return }
+        guard !fatal, config.allowRegistration, !proxyBusy, network else { return }
         let clock = Self.elapsed()
         let candidates = engine.entries().filter { AtRepository.controlTopic($0.event) == AtRepository.plcTopic && $0.event.pubkey != author?.nostrPubkey }
         guard let (did, operation) = candidates.lazy.compactMap({ e in (try? AtRepository.plcDid(e.event.content)).map { ($0, e.event.content) } })
                 .first(where: { clock >= (self.proxyNext[$0.0]?.1 ?? 0) }) else { return }
         proxyBusy = true
-        let directory = plcDirectory
+        let directory = config.plcDirectory
         Task { [weak self] in
             let confirmed = await PlcDirectory.check(directory: directory, did: did, genesisJson: operation, previouslyConfirmed: false, allowRegistration: true).genesisConfirmed
             guard let self else { return }

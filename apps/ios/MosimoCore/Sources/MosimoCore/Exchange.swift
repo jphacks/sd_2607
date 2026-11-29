@@ -57,12 +57,18 @@ public final class Session {
     var reconcileCandidates = Set<String>()
     var reconciledSummary: [UInt8]?
     var sawReconcile = false
-    /// Requests we issued: request ID → event IDs (hex) still open.
+    /// Requests we issued: request ID → event IDs (hex) still open. At most [Exchange.maxOpenWantIds] IDs in all.
     var requests = [Int64: Set<String>]()
-    /// Event IDs (hex) the peer is known to hold.
+    /// Last time our open requests moved: the first one was sent, a transfer began or carried data, or the peer answered.
+    var lastProgress: Int64
+    /// The open-WANT cap was reached once in this session (logged once).
+    var wantCapped = false
+    /// Event IDs (hex) we hold that the peer is known to hold too (reconciliation, their INVENTORY, RESULT). Only IDs we
+    /// hold matter (we offer nothing else) and are recorded, so with [offered] it stays within our store.
     var peerHas = Set<String>()
+    /// IDs we already offered in an INVENTORY (ours, so within our store).
     var offered = Set<String>()
-    /// Peer WANTs not yet started: (event ID hex, peer's request ID).
+    /// Peer WANTs not yet started: (event ID hex, peer's request ID). One entry per ID, all eligible: within our store.
     var queue = [(String, Int64)]()
     var outgoing = [Int64: OutTransfer]()
     var sending: OutTransfer?
@@ -81,7 +87,7 @@ public final class Session {
     /// Last message received; a settled BLE link is released after a quiet period (mesh §3.4).
     var lastActivity: Int64
     init(link: Link, handle: String, began: Int64, node: String?) {
-        self.link = link; self.handle = handle; self.began = began; self.node = node; lastActivity = began
+        self.link = link; self.handle = handle; self.began = began; self.node = node; lastActivity = began; lastProgress = began
     }
 
     final class OutTransfer {
@@ -120,6 +126,11 @@ public final class Exchange {
     static let helloTimeoutMs: Int64 = 60_000, transferTimeoutMs: Int64 = 90_000, reconcileTimeoutMs: Int64 = 60_000
     /// mesh §3.4: quiet time after reconciliation before a BLE link is released (as the ESP32 relay does).
     static let settledMs: Int64 = 5_000
+    /// Largest mesh.time `now` (Unix seconds) accepted from a peer's HELLO; anything else is ignored.
+    static let maxTimeHint: Int64 = 1 << 40
+    /// Bounds the event IDs one session leaves open in our WANTs and in a reconciliation's need set (2 MiB of IDs). A peer
+    /// offering more loses only priority choice beyond it; the rest waits for the next reconciliation (see want()).
+    public static let maxOpenWantIds = 65_536
 
     private let engine: MeshEngine
     private let now: () -> Int64, elapsed: () -> Int64
@@ -135,8 +146,8 @@ public final class Exchange {
     private let timeHint: () -> [String: Cbor]?
     private let onTimeHint: (String, Int64, Int) -> Void
     private let messageLimit: Int, initialCredit: Int
-    /// Event IDs not worth requesting (targets stopped by reports); refused again by MeshEngine.admit if they arrive.
-    private let skip: (String) -> Bool
+    /// Event IDs one session may leave open in our WANTs ([maxOpenWantIds]); tests lower it.
+    private let maxOpenWants: Int
     public private(set) var sessions = [Session]()
     // ponytail: in-memory FIFO; a restarted app re-wants a refused bundle once.
     private var refused = [String]()
@@ -145,8 +156,8 @@ public final class Exchange {
                 log: @escaping (String) -> Void = { _ in }, allowedPeerNode: String? = nil,
                 forwarded: @escaping (String, String) -> Void = { _, _ in }, accepted: @escaping (StoredBundle) throws -> Void = { _ in },
                 timeHint: @escaping () -> [String: Cbor]? = { nil }, onTimeHint: @escaping (String, Int64, Int) -> Void = { _, _, _ in },
-                messageLimit: Int = Exchange.messageLimit, initialCredit: Int = Exchange.initialCredit, skip: @escaping (String) -> Bool = { _ in false }) {
-        self.skip = skip
+                messageLimit: Int = Exchange.messageLimit, initialCredit: Int = Exchange.initialCredit, maxOpenWants: Int = Exchange.maxOpenWantIds) {
+        self.maxOpenWants = maxOpenWants
         self.engine = engine; self.now = now; self.elapsed = elapsed; self.note = note; self.log = log
         self.allowedPeerNode = allowedPeerNode; self.forwarded = forwarded; self.accepted = accepted
         self.timeHint = timeHint; self.onTimeHint = onTimeHint; self.messageLimit = messageLimit; self.initialCredit = initialCredit
@@ -183,10 +194,11 @@ public final class Exchange {
             try require(s.ready, "HELLO required")
             switch m {
             case let .reconcile(id, message): try reconcile(s, id, message)
-            case let .inventory(ids):
+            case let .inventory(list):
                 if s.sawReconcile { s.link.synced(s.handle) }
-                for id in ids { s.peerHas.insert(hex(id)) }
-                want(s, ids.map(hex))
+                let ids = list.map(hex), owned = owned()
+                s.peerHas.formUnion(ids.filter(owned.contains))
+                want(s, ids, owned)
             case let .want(r, ids): if s.sawReconcile { s.link.synced(s.handle) }; want(s, r, ids)
             case let .begin(t, r, target, length, fragment): begin(s, t, r, target, length, fragment)
             case let .data(t, fragment): try data(s, t, fragment)
@@ -207,7 +219,10 @@ public final class Exchange {
 
     /// Offers newly held candidates to every peer; side 0 also re-reconciles when its set changed since the last pass.
     public func broadcastInventory() {
+        let owned = owned()
         for s in sessions where s.ready {
+            // Our store churns (eviction, expiry, removal): forget IDs we no longer hold so both sets stay within it.
+            s.peerHas.formIntersection(owned); s.offered.formIntersection(owned)
             // mesh §5.6: INVENTORY only offers what became a candidate after reconciliation, never the whole store.
             if s.sawReconcile { inventory(s) }
             if s.side == 0 && s.reconcile == nil && s.reconciledSummary != engine.summary(nowMillis: now(), elapsedMillis: elapsed()) { startReconcile(s) }
@@ -234,6 +249,11 @@ public final class Exchange {
             // A peer that never answers is gone (killed app, stale link); free the slot so a fresh link can form.
             if s.reconcile != nil && t - s.reconcileStarted > Self.reconcileTimeoutMs { log("reconciliation timed out with \(s.label); dropping"); drop(s); continue }
             s.requests = s.requests.filter { !$0.value.isEmpty }
+            // Open requests that neither begin nor get answered: the settled release above never fires while they are
+            // open, and other messages keep lastActivity fresh, so this is what frees such a session.
+            if !s.requests.isEmpty && t - s.lastProgress > Self.transferTimeoutMs {
+                log("no progress on \(s.requests.values.reduce(0) { $0 + $1.count }) requested IDs from \(s.label); dropping"); drop(s); continue
+            }
             if s.ready { pump(s) }
         }
     }
@@ -259,7 +279,8 @@ public final class Exchange {
         if nonce == s.nonce { drop(s); return }
         s.peer = (maxBundle, credit, maxMessage, nonce)
         s.side = s.nonce.lexicographicallyPrecedes(nonce) ? 0 : 1
-        if let hint = ext.first(where: { $0["$type"] == .text(Messages.timeHint) }), let peerNow = hint["now"]?.int,
+        // mesh.time: a peer-supplied value; range-check before any arithmetic (0 ... 2^40 s keeps the delta far from overflow).
+        if let hint = ext.first(where: { $0["$type"] == .text(Messages.timeHint) }), let peerNow = hint["now"]?.int, (0...Self.maxTimeHint).contains(peerNow),
            let confidence = hint["confidence"]?.int, (0...3).contains(confidence) {
             onTimeHint(s.label, peerNow - now() / 1000, Int(confidence))
         }
@@ -274,7 +295,8 @@ public final class Exchange {
 
     private func startReconcile(_ s: Session) {
         let items = candidates()
-        guard let neg = try? Negentropy(items, frameSizeLimit: frameLimit(s) - Messages.reconcileOverhead) else { return }
+        // Collecting "need" stops at the same cap as open WANTs (see want()); the reconciliation still runs to its end.
+        guard let neg = try? Negentropy(items, frameSizeLimit: frameLimit(s) - Messages.reconcileOverhead, needLimit: maxOpenWants) else { return }
         s.reconcile = neg; s.reconcileId = s.nextReconcile; s.nextReconcile += 1; s.reconcileStarted = elapsed()
         s.reconcileCandidates = Set(items.map { hex($0.id) })
         s.sawReconcile = true
@@ -303,12 +325,22 @@ public final class Exchange {
         if let reply = try responder.reconcile(message) { _ = send(s, .reconcile(id: id, message: reply)) }
     }
 
-    private func want(_ s: Session, _ ids: [String]) {
-        let owned = Set(engine.entries().map(\.event.id))
+    private func want(_ s: Session, _ ids: [String], _ owned: Set<String>? = nil) {
+        let owned = owned ?? self.owned()
         let open = Set(s.requests.values.flatMap { $0 })
         var seen = Set<String>()
-        let missing = ids.filter { !owned.contains($0) && !refused.contains($0) && !open.contains($0) && !skip($0) && seen.insert($0).inserted }
+        let wanted = ids.filter { !owned.contains($0) && !refused.contains($0) && !open.contains($0) && seen.insert($0).inserted }
+        // The bound on state a peer controls: at most maxOpenWants IDs open per session. No lower cap: the sender orders by
+        // priority only across what was asked, so asking for less costs priority. An honest peer holding more than this
+        // many events we lack loses only that choice beyond the cap; the excess is not kept anywhere and is found again by
+        // the next reconciliation or session. The real fix is exchanging in rounds, which needs a protocol change.
+        let missing = Array(wanted.prefix(max(maxOpenWants - open.count, 0)))
+        if missing.count < wanted.count && !s.wantCapped {
+            s.wantCapped = true
+            log("\(s.label) offers more than \(maxOpenWants) events we lack; \(wanted.count - missing.count) wait for a later reconciliation")
+        }
         if missing.isEmpty { return }
+        if open.isEmpty { s.lastProgress = elapsed() } // only the first open request starts the clock; later WANTs never reset it
         for chunk in missing.chunked(Messages.idsPerMessage(frameLimit(s))) {
             let id = s.nextRequest; s.nextRequest += 1
             s.requests[id] = Set(chunk)
@@ -316,6 +348,8 @@ public final class Exchange {
         }
         log("want \(missing.count) from \(s.label)")
     }
+
+    private func owned() -> Set<String> { Set(engine.entries().map(\.event.id)) }
 
     private func inventory(_ s: Session, _ candidates: Set<String>? = nil) {
         let ids = candidates.map(Array.init) ?? engine.inventory(nowMillis: now(), elapsedMillis: elapsed())
@@ -327,9 +361,14 @@ public final class Exchange {
 
     private func want(_ s: Session, _ requestId: Int64, _ ids: [[UInt8]]) {
         let eligible = Set(engine.inventory(nowMillis: now(), elapsedMillis: elapsed()))
+        var queued = Set(s.queue.map(\.0))
         for id in ids {
             let h = hex(id)
-            if eligible.contains(h) { s.queue.append((h, requestId)) }
+            // An ID already queued is not queued twice, so the queue stays within our store. This request's entry is
+            // closed (mesh §5.7: every requested event ends in BEGIN or RESULT); the earlier request delivers the event.
+            if queued.contains(h) {
+                _ = send(s, .result(target: .event(side: s.peerSide, requestId: requestId, id: id), code: Messages.resultUnavailable, reason: Messages.reasonNone))
+            } else if eligible.contains(h) { s.queue.append((h, requestId)); queued.insert(h) }
             else { _ = send(s, .result(target: .event(side: s.peerSide, requestId: requestId, id: id), code: Messages.resultUnavailable, reason: Messages.reasonMissing)) }
         }
         // mesh §9: higher effective priority first across everything this peer is waiting for.
@@ -393,7 +432,7 @@ public final class Exchange {
             else { log("peer \(s.label) refused \(t.eventId.prefix(8)): code \(code) reason \(reason)") }
             pump(s)
         case let .event(side, requestId, id):
-            if side == s.side { s.requests[requestId]?.remove(hex(id)) }
+            if side == s.side, s.requests[requestId]?.remove(hex(id)) != nil { s.lastProgress = elapsed() }
         case .object: break
         }
     }
@@ -405,6 +444,7 @@ public final class Exchange {
             _ = send(s, .result(target: .transfer(side: s.peerSide, transferId: transferId), code: code, reason: reason))
         }
         guard let request = s.requests[requestId], request.contains(id) else { reply(Messages.resultRejected, Messages.reasonPolicy); return }
+        s.lastProgress = elapsed()
         if engine.entries().contains(where: { $0.event.id == id }) {
             s.requests[requestId]?.remove(id); s.peerHas.insert(id); reply(Messages.resultAlreadyHeld, Messages.reasonNone); return
         }
@@ -422,7 +462,7 @@ public final class Exchange {
     }
 
     private func append(_ s: Session, _ t: Session.InTransfer, _ fragment: [UInt8]) {
-        t.lastActivity = elapsed()
+        t.lastActivity = elapsed(); s.lastProgress = t.lastActivity
         if t.buffer.count + fragment.count > t.granted || t.buffer.count + fragment.count > t.length {
             s.incoming[t.id] = nil; closeIncoming(s, t.id)
             s.requests[t.requestId]?.remove(t.eventId)
