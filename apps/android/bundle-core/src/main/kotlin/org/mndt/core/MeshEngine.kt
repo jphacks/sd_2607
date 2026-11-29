@@ -81,15 +81,20 @@ class MeshEngine(var clockConfidence: ClockConfidence = ClockConfidence.UNKNOWN)
     fun accept(bytes: ByteArray, nowMillis: Long, elapsedMillis: Long): StoredBundle? =
         insert(bytes, nowMillis, elapsedMillis, applyRateLimit = true)
 
-    /** Without a monotonic downtime (reboot) the wall-clock gap counts as residence; a clock going backwards counts as zero. */
+    /**
+     * Without a monotonic downtime (reboot) the wall-clock gap counts as residence; a clock going backwards counts as zero.
+     * [ageMillis] is the age saved separately ([age]) for bytes stored once; null takes the age inside [bytes]
+     * (a [checkpoint] snapshot). Both give the same result for the same age.
+     */
     fun restore(bytes: ByteArray, receivedAtMillis: Long, nowMillis: Long, elapsedMillis: Long,
-                downtimeMillis: Long? = null): StoredBundle? {
+                downtimeMillis: Long? = null, ageMillis: Long? = null): StoredBundle? {
         val bundle = parse(bytes, saved = true)
         val age = bundle.getAgeBlockData() ?: error("missing bundle age")
         require(downtimeMillis == null || downtimeMillis >= 0)
+        require(ageMillis == null || ageMillis >= 0)
         // ponytail: an untrusted wall clock may under-count reboot downtime; MAX_RESIDENCE still bounds uptime.
         val downtime = downtimeMillis ?: positiveDifference(nowMillis, receivedAtMillis)
-        age.age = saturatedAdd(age.age, downtime)
+        age.age = saturatedAdd(ageMillis ?: age.age, downtime)
         // Expired entries remain available to the relay backlog, but never to mesh forwarding.
         return insert(bundle.cborMarshal(), nowMillis, elapsedMillis, applyRateLimit = false, restoring = true)
     }
@@ -104,6 +109,9 @@ class MeshEngine(var clockConfidence: ClockConfidence = ClockConfidence.UNKNOWN)
         return if (clockConfidence != ClockConfidence.TRUSTED || expiry == null) DeliveryDeadline.UNKNOWN
         else if (expiry.toEpochMilli() > nowMillis) DeliveryDeadline.WITHIN_DEADLINE else DeliveryDeadline.EXPIRED
     }
+
+    /** Accumulated monotonic age of [entry] now; with its unchanged bytes, what [restore] needs to resume it. */
+    fun age(entry: StoredBundle, elapsedMillis: Long): Long = currentAge(entry, elapsedMillis)
 
     /** Snapshot accumulated monotonic age without modifying the stored original or signed event. */
     fun checkpoint(entry: StoredBundle, nowMillis: Long, elapsedMillis: Long): StoredBundle {

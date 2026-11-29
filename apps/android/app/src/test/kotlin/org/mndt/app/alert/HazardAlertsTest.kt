@@ -9,6 +9,7 @@ import org.mndt.app.ui.map.regionsContain
 import org.mndt.app.ui.map.regionsDistanceMeters
 import org.mndt.core.Attest
 import org.mndt.core.PublicIngress
+import org.mndt.mesh.Annotation
 import org.mndt.mesh.Area
 import org.mndt.mesh.Hazard
 import org.mndt.mesh.HazardKind
@@ -18,6 +19,7 @@ import org.mndt.mesh.Origin
 import org.mndt.mesh.PostExtensions
 import org.mndt.mesh.PostView
 import org.mndt.mesh.Region
+import org.mndt.mesh.Relation
 import org.mndt.mesh.Scale
 
 /** Hazard notification genres and conditions, single alerting and batching. */
@@ -101,26 +103,66 @@ class HazardAlertsTest {
             post(id, hazard, chain = chain, createdAt = createdAt, regions = regions, content = text).let { p ->
                 p.copy(ext = p.ext.copy(origin = origin?.let { Origin((it.first * 1e6).toLong(), (it.second * 1e6).toLong()) }))
             }
+        fun endorsement(target: String, by: String = "friend", did: String? = null, relation: Relation = Relation.ENDORSEMENT) =
+            PostView("$by-on-$target-$relation", by, "確認しました", hop = 0, relayAccepted = false, did = did, createdAt = now - 30,
+                ext = PostExtensions(annotation = Annotation(relation, target)))
+        /** The reports, each endorsed once by someone else. */
+        fun endorsed(vararg reports: PostView) = reports.toList() + reports.map { endorsement(it.id) }
         val near = 38.285 to 140.869 // about 1.9 km north of the fix
         val far = 38.290 to 140.869 // about 2.4 km
-        val reports = alerts(listOf(report("o", origin = near)), here = sendai)
+        val reports = alerts(endorsed(report("o", origin = near)), here = sendai)
         assertEquals(listOf("o" to AlertGenre.NEARBY_DANGER), reports.map { it.post.id to it.genre })
-        assertEquals(emptyList<String>(), ids(listOf(report("o", origin = far)), here = sendai))
+        assertEquals(emptyList<String>(), ids(endorsed(report("o", origin = far)), here = sendai))
         // An area counts by its nearest edge: a 1 km circle 2.9 km away is 1.9 km from its edge.
-        assertEquals(listOf("c"), ids(listOf(report("c", regions = listOf(Region.Circle(38_294_000, 140_869_000, 1_000_000)))), here = sendai))
-        assertEquals(listOf("g"), ids(listOf(report("g", regions = miyagi)), here = sendai))
-        assertEquals(emptyList<String>(), ids(listOf(report("g", regions = listOf(Region.Geohash("xn7")))), here = sendai))
+        assertEquals(listOf("c"), ids(endorsed(report("c", regions = listOf(Region.Circle(38_294_000, 140_869_000, 1_000_000)))), here = sendai))
+        assertEquals(emptyList<String>(), ids(endorsed(report("g", regions = listOf(Region.Geohash("xn7")))), here = sendai))
         // Unknown fix, no position, other categories, older than an hour, our own: never.
-        assertEquals(emptyList<String>(), ids(listOf(report("o", origin = near)), here = null))
-        assertEquals(emptyList<String>(), ids(listOf(report("n")), here = sendai))
-        assertEquals(emptyList<String>(), ids(listOf(report("s", origin = near, text = "［注意］路面凍結"), report("t", origin = near, text = "川が溢れそう")), here = sendai))
-        assertEquals(listOf("h"), ids(listOf(report("h", origin = near, createdAt = now - NEARBY_WINDOW_SECONDS)), here = sendai))
-        assertEquals(emptyList<String>(), ids(listOf(report("h", origin = near, createdAt = now - NEARBY_WINDOW_SECONDS - 1)), here = sendai))
-        assertEquals(emptyList<String>(), alertCandidates(listOf(report("o", origin = near)), "bot", now, sendai, emptySet()))
+        assertEquals(emptyList<String>(), ids(endorsed(report("o", origin = near)), here = null))
+        assertEquals(emptyList<String>(), ids(endorsed(report("n")), here = sendai))
+        assertEquals(emptyList<String>(), ids(endorsed(report("s", origin = near, text = "［注意］路面凍結"), report("t", origin = near, text = "川が溢れそう")), here = sendai))
+        assertEquals(listOf("h"), ids(endorsed(report("h", origin = near, createdAt = now - NEARBY_WINDOW_SECONDS)), here = sendai))
+        assertEquals(emptyList<String>(), ids(endorsed(report("h", origin = near, createdAt = now - NEARBY_WINDOW_SECONDS - 1)), here = sendai))
+        assertEquals(emptyList<String>(), alertCandidates(endorsed(report("o", origin = near)), "bot", now, sendai, emptySet()))
         // An official hazard is never a user's report, even with the 「［危険］」 prefix (it follows the official rules).
-        assertEquals(emptyList<String>(), ids(listOf(report("f", origin = near, chain = official, hazard = hazard("Severe"))), here = sendai))
+        assertEquals(emptyList<String>(), ids(endorsed(report("f", origin = near, chain = official, hazard = hazard("Severe"))), here = sendai))
         // A user's own hazard claim is still a user's report.
-        assertEquals(listOf("u"), ids(listOf(report("u", origin = near, hazard = hazard("Minor"))), here = sendai))
+        assertEquals(listOf("u"), ids(endorsed(report("u", origin = near, hazard = hazard("Minor"))), here = sendai))
+    }
+
+    @Test fun anUnverifiedDangerReportNeedsAnIndependentEndorsement() {
+        val near = 38.285 to 140.869
+        val r = post("r", hazard = null, chain = null, content = "［危険］川が溢れそう")
+            .let { it.copy(did = "did:plc:poster", ext = it.ext.copy(origin = Origin((near.first * 1e6).toLong(), (near.second * 1e6).toLong()))) }
+        fun by(pubkey: String, did: String? = null, relation: Relation = Relation.ENDORSEMENT) =
+            PostView("$pubkey-$relation", pubkey, "確認しました", hop = 0, relayAccepted = false, did = did, createdAt = now - 30,
+                ext = PostExtensions(annotation = Annotation(relation, "r")))
+        assertEquals(emptyList<String>(), ids(listOf(r), here = sendai))
+        // Not independent: the poster's own key, the poster's DID under another key, this device; nor a correction.
+        assertEquals(emptyList<String>(), ids(listOf(r, by("bot"), by("bot2", did = "did:plc:poster"), by("me"), by("x", relation = Relation.CORRECTION)), here = sendai))
+        // Nothing above marked it handled, so the endorsement alerts it whenever it arrives.
+        assertEquals(listOf("r"), ids(listOf(r, by("friend")), here = sendai))
+        // A sender whose chain is confirmed now (not an official hazard) needs none.
+        val identity = official.copy(roles = listOf(Attest.ROLE_IDENTITY), importAuthorized = false)
+        assertEquals(listOf("r"), ids(listOf(r.copy(chain = identity)), here = sendai))
+    }
+
+    @Test fun anUnverifiedDangerReportCountsOnlySmallAreas() {
+        fun area(id: String, region: Region, origin: Pair<Double, Double>? = null) = post(id, hazard = null, chain = null, content = "［危険］土砂崩れ",
+            regions = listOf(region)).let { p -> p.copy(ext = p.ext.copy(origin = origin?.let { Origin((it.first * 1e6).toLong(), (it.second * 1e6).toLong()) })) }
+        fun endorsedIds(p: PostView) = ids(listOf(p, PostView("e", "friend", "確認しました", hop = 0, relayAccepted = false, createdAt = now - 30,
+            ext = PostExtensions(annotation = Annotation(Relation.ENDORSEMENT, p.id)))), here = sendai)
+        // Geohash cells around Sendai: 5 characters ≈ 3.1 km half-diagonal counts; 4 (≈ 12 km) and 3 do not.
+        assertEquals(listOf("g5"), endorsedIds(area("g5", Region.Geohash("xnu1t"))))
+        assertEquals(emptyList<String>(), endorsedIds(area("g4", Region.Geohash("xnu1"))))
+        assertEquals(emptyList<String>(), endorsedIds(area("g3", Region.Geohash("xnu"))))
+        // Circle radius is in mm: exactly 10 km (edge ≈ 1.1 km from the fix) counts, 1 mm more does not.
+        assertEquals(listOf("c"), endorsedIds(area("c", Region.Circle(38_368_000, 140_869_000, 10_000_000))))
+        assertEquals(emptyList<String>(), endorsedIds(area("c", Region.Circle(38_368_000, 140_869_000, 10_000_001))))
+        // A wide area does not hide a near origin point.
+        assertEquals(listOf("o"), endorsedIds(area("o", Region.Geohash("xnu"), origin = 38.285 to 140.869)))
+        // A sender whose chain is confirmed now keeps any area.
+        val identity = official.copy(roles = listOf(Attest.ROLE_IDENTITY), importAuthorized = false)
+        assertEquals(listOf("w"), ids(listOf(area("w", Region.Geohash("xnu")).copy(chain = identity)), here = sendai))
     }
 
     @Test fun regionContainmentAndDistance() {

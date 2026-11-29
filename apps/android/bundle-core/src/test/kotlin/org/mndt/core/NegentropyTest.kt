@@ -45,6 +45,17 @@ class NegentropyTest {
         assertTrue(need.isEmpty())
     }
 
+    @Test fun needStopsAtItsLimitAndTheReconciliationStillEnds() {
+        val r = Random(11)
+        val theirs = List(500) { item(r, 1_700_000_000L + r.nextLong(0, 5000)) }
+        val init = Negentropy(emptyList(), 1000, needLimit = 40)
+        var msg: ByteArray? = init.initiate()
+        var rounds = 0
+        while (msg != null) { msg = init.reconcile(Negentropy(theirs, 1000).reconcile(msg)!!); require(++rounds < 500) { "no convergence" } }
+        assertEquals(40, init.needIds.size)
+        assertTrue(init.needIds.map(::key).toSet().all { id -> theirs.any { key(it.id) == id } })
+    }
+
     @Test fun firstMessageMatchesReferenceVectorForEmptySet() {
         // Reference implementation: version byte 0x61, infinity bound (0, 0-length prefix), IdList mode with 0 IDs.
         assertArrayEquals(byteArrayOf(0x61, 0, 0, 2, 0), Negentropy(emptyList(), 0).initiate())

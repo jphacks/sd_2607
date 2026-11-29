@@ -20,6 +20,8 @@ dependencies {
     implementation("fr.acinq.secp256k1:secp256k1-kmp-jni-android:0.24.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    // Framework SQLite on the JVM for the store tests (StateDatabaseTest); SDK 36 needs the JDK 21 the tests run on.
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testRuntimeOnly("fr.acinq.secp256k1:secp256k1-kmp-jni-jvm:0.24.0")
 }
 configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {

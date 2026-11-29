@@ -107,8 +107,11 @@ class MeshCoordinator private constructor(private val context: Context) {
     private var revocationBusy = false
     private var revocationNext = 0L
     private val clockSkews = linkedMapOf<String, ClockSkew>()
-    /** Deletion requests (delete §3) and reports (report §2) seen so far; rebuilt from the store at launch. */
-    private val moderation = Moderation()
+    /**
+     * Deletion requests (delete §3) and reports (report §2) seen so far; rebuilt from the store at launch. Every
+     * report-based stop (admit, suppressed, prune, UI, relay export) asks it, so its exemptions hold everywhere.
+     */
+    private val moderation = Moderation(chain = ::chainOf)
     /** Posts reported from this device in this run (the report events themselves are in the store). */
     private val reported = mutableSetOf<String>()
     private var lastChainFlush = 0L
@@ -145,8 +148,7 @@ class MeshCoordinator private constructor(private val context: Context) {
     private val exchange = Exchange(engine, ::now, ::elapsed, ::note, allowedPeerNode, allowedAuthor,
         forwarded = { id, peer -> forwarded.getOrPut(id) { mutableSetOf() } += peer },
         accepted = { absorbControl(it.event); persist(); drainRelay(); if (it.event.kind == 1) received(online = false) },
-        timeHint = ::timeHint, onTimeHint = { peer, delta, confidence -> noteSkew(peer, delta, confidence) },
-        skip = { moderation.skip(it) })
+        timeHint = ::timeHint, onTimeHint = { peer, delta, confidence -> noteSkew(peer, delta, confidence) })
     private val http = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS).callTimeout(25, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
@@ -174,8 +176,9 @@ class MeshCoordinator private constructor(private val context: Context) {
     // TODO(undecided): no production PDS/PLC policy is selected. Configure metadata before first install.
     private val pds = metadata?.getString("mosimo.pds.endpoint") ?: metadata?.getString("mndt.pds.endpoint") ?: "https://pds.invalid"
     private val plcDirectory = metadata?.getString("mosimo.plc.directory") ?: metadata?.getString("mndt.plc.directory") ?: ""
-    private val allowRegistration = metadata?.getBoolean("mosimo.plc.registration.enabled", false)
-        ?: metadata?.getBoolean("mndt.plc.registration.enabled", false) ?: false
+    private val allowRegistration = metadata?.let { m ->
+        metadataFlag("mosimo.plc.registration.enabled", "mndt.plc.registration.enabled", m::containsKey) { m.getBoolean(it) }
+    } ?: false
 
     private val listener = object : LinkListener {
         override fun onConnected(link: Link, peer: String, node: String?) = enqueue(critical = true) {
@@ -222,7 +225,7 @@ class MeshCoordinator private constructor(private val context: Context) {
         }
         enqueue(critical = true) {
             try {
-                val saved = store.load() ?: DiskState(SecretKeys.generate(), pdsEndpoint = pds).also { store.save(it, emptyList()) }
+                val saved = store.load() ?: DiskState(SecretKeys.generate(), pdsEndpoint = pds).also { store.save(it, emptyMap()) }
                 disk = saved
                 author = Author(saved.keys, saved.pdsEndpoint)
                 revocations = PublicIngress.RevocationStore(saved.revocations)
@@ -230,7 +233,7 @@ class MeshCoordinator private constructor(private val context: Context) {
                 val monotonic = elapsed()
                 // One unreadable bundle (e.g. after a policy change) must not take the rest of the store down.
                 // A blocked author's bundle is dropped here too, but that is policy, not corruption.
-                val lost = saved.bundles.count { runCatching { engine.restore(it.bytes, it.receivedAtMillis, wall, monotonic, it.downtime(bootCount, monotonic)) }
+                val lost = saved.bundles.count { runCatching { engine.restore(it.bytes, it.receivedAtMillis, wall, monotonic, it.downtime(bootCount, monotonic), it.ageMillis) }
                     .exceptionOrNull().let { e -> e != null && e !is BlockedAuthor } }
                 if (lost > 0) note("保存済み Bundle ${lost} 件を読めず破棄")
                 engine.entries().forEach { seenAt.putIfAbsent(it.event.id, Instant.ofEpochMilli(it.receivedAtMillis)) }
@@ -455,7 +458,8 @@ class MeshCoordinator private constructor(private val context: Context) {
             revocations = revocations.all())
         val wall = now()
         val monotonic = elapsed()
-        try { store.save(clean, entries.map { engine.checkpoint(it, wall, monotonic) }, bootCount); disk = clean; dirty = false }
+        // A stored bundle's bytes are written once; each persist updates only its age and clock columns.
+        try { store.save(clean, entries.associate { it.event.id to SavedBundle(it.bytes, wall, monotonic, bootCount, engine.age(it, monotonic)) }); disk = clean; dirty = false }
         catch (e: Exception) {
             fatal = true
             stopInternal(stopService = true)
@@ -1012,3 +1016,13 @@ class MeshCoordinator private constructor(private val context: Context) {
 }
 
 private fun org.mndt.core.NostrEvent.isPlcGenesis() = AtRepository.controlTopic(this) == AtRepository.PLC_TOPIC
+
+/**
+ * A Boolean manifest meta-data flag: [key] when present, else the legacy [oldKey], else false. A `getBoolean(key, false)`
+ * chain cannot fall back: it returns false, never null, for an absent key.
+ */
+internal fun metadataFlag(key: String, oldKey: String, present: (String) -> Boolean, value: (String) -> Boolean): Boolean = when {
+    present(key) -> value(key)
+    present(oldKey) -> value(oldKey)
+    else -> false
+}

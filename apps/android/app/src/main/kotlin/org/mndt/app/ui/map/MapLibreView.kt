@@ -96,7 +96,11 @@ fun MapLibreView(handle: MapHandle, regions: String, me: String, onClick: (Doubl
     val click by rememberUpdatedState(onClick)
     val view = remember {
         MapLibre.getInstance(context)
-        // ponytail: ambient cache only (viewed tiles); add OfflineManager regions if whole-area prefetch is needed.
+        // ponytail: ambient cache only (viewed tiles). No OfflineManager prefetch of unviewed areas: GSI lets apps use
+        // 地理院タイル without an application when loaded in real time (maps.gsi.go.jp/development/ichiran.html). A device
+        // that downloads the tiles itself from the GSI servers and keeps them only as a cache for its own user is probably
+        // close to that no-application side, but GSI does not address this case explicitly, so a grey area remains; the
+        // prefetch is therefore not built for now.
         OfflineManager.getInstance(context).setMaximumAmbientCacheSize(200L * 1024 * 1024, object : OfflineManager.FileSourceCallback {
             override fun onSuccess() {}
             override fun onError(message: String) {}

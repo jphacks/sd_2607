@@ -188,7 +188,7 @@ private fun AlertSwitch() {
                 AlertGenre.EARTHQUAKE -> Icons.Outlined.Vibration to "公式の地震情報"
                 AlertGenre.WEATHER -> Icons.Outlined.Thunderstorm to "公式の気象警報・注意報、台風情報"
                 AlertGenre.OTHER_OFFICIAL -> Icons.Outlined.Campaign to "公式の津波・火山などの情報"
-                AlertGenre.NEARBY_DANGER -> Icons.Outlined.WarningAmber to "現在地から2km以内の利用者の「危険」投稿（未確認）"
+                AlertGenre.NEARBY_DANGER -> Icons.Outlined.WarningAmber to "現在地から2km以内・投稿から1時間以内の、利用者の「危険」投稿のうち、ほかの利用者が「確認した」もの（未確認情報）"
             }
             SwitchRow(icon, Mosimo.danger, genre.label, subtitle, on[genre] == true) {
                 on[genre] = it; HazardNotifier.setEnabled(context, genre, it)

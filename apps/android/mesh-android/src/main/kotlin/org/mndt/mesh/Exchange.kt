@@ -29,13 +29,20 @@ internal class Session(val link: Link, val handle: String, val began: Long, val 
     var reconcileCandidates: Set<String> = emptySet()
     var reconciledSummary: ByteArray? = null
     var sawReconcile = false
-    /** Requests we issued: request ID → event IDs (hex) still open. */
+    /** Requests we issued: request ID → event IDs (hex) still open. At most [Exchange.MAX_OPEN_WANT_IDS] IDs in all. */
     val requests = linkedMapOf<Long, MutableSet<String>>()
-    /** Event IDs (hex) the peer is known to hold (reconciliation, their INVENTORY/WANT outcome, RESULT). */
+    /** Last time our open requests moved: the first one was sent, a transfer began or carried data, or the peer answered. */
+    var lastProgress = began
+    /** The open-WANT cap was reached once in this session (logged once). */
+    var wantCapped = false
+    /**
+     * Event IDs (hex) we hold that the peer is known to hold too (reconciliation, their INVENTORY, RESULT). Only IDs
+     * we hold matter (we offer nothing else) and are recorded, so with [offered] it stays within our store.
+     */
     val peerHas = hashSetOf<String>()
-    /** IDs we already offered in an INVENTORY. */
+    /** IDs we already offered in an INVENTORY (ours, so within our store). */
     val offered = hashSetOf<String>()
-    /** Peer WANTs not yet started: (event ID hex, peer's request ID). */
+    /** Peer WANTs not yet started: (event ID hex, peer's request ID). One entry per ID, all eligible: within our store. */
     val queue = ArrayDeque<Pair<String, Long>>()
     /** Our transfers that have begun and lack a RESULT, by transfer ID. */
     val outgoing = linkedMapOf<Long, OutTransfer>()
@@ -79,10 +86,12 @@ internal class Exchange(
     /** Our HELLO receive limits (mesh §5.4); tests lower them to emulate small devices. */
     private val messageLimit: Int = MESSAGE_LIMIT,
     private val initialCredit: Int = INITIAL_CREDIT,
-    /** Event IDs not worth requesting (targets stopped by reports); refused again by MeshEngine.admit if they arrive. */
-    private val skip: (String) -> Boolean = { false },
+    /** Event IDs one session may leave open in our WANTs ([MAX_OPEN_WANT_IDS]); tests lower it. */
+    private val maxOpenWants: Int = MAX_OPEN_WANT_IDS,
 ) {
     val sessions = linkedMapOf<Pair<Link, String>, Session>()
+    // Events MeshEngine.admit refused (blocked author, or stopped by deletion/reports once seen): not wanted again.
+    // Reported IDs are still wanted once, since only the event itself shows whether reports may stop it.
     // ponytail: in-memory FIFO; a restarted app re-wants a refused bundle once.
     private val refused = linkedSetOf<String>()
     private val messages = hashMapOf<Session, Pair<Long, Int>>()
@@ -116,7 +125,12 @@ internal class Exchange(
             require(s.peer != null) { "HELLO required" }
             when (m) {
                 is Msg.Reconcile -> reconcile(s, m)
-                is Msg.Inventory -> { s.sawReconcile.let { if (it) s.link.synced(s.handle) }; m.ids.forEach { s.peerHas += hex(it) }; want(s, m.ids.map(::hex)) }
+                is Msg.Inventory -> {
+                    s.sawReconcile.let { if (it) s.link.synced(s.handle) }
+                    val ids = m.ids.map(::hex); val owned = owned()
+                    ids.filterTo(s.peerHas) { it in owned }
+                    want(s, ids, owned)
+                }
                 is Msg.Want -> { if (s.sawReconcile) s.link.synced(s.handle); want(s, m) }
                 is Msg.Begin -> begin(s, m)
                 is Msg.Data -> data(s, m)
@@ -135,11 +149,13 @@ internal class Exchange(
     }
 
     /** Offers newly held candidates to every peer; side 0 also re-reconciles when its set changed since the last pass. */
-    fun broadcastInventory() = sessions.values.filter { it.peer != null }.forEach { s ->
+    fun broadcastInventory() = owned().let { owned -> sessions.values.filter { it.peer != null }.forEach { s ->
+        // Our store churns (eviction, expiry, removal): forget IDs we no longer hold so both sets stay within it.
+        s.peerHas.retainAll(owned); s.offered.retainAll(owned)
         // mesh §5.6: INVENTORY only offers what became a candidate after reconciliation, never the whole store.
         if (s.sawReconcile) inventory(s)
         if (s.side == 0 && s.reconcile == null && s.reconciledSummary?.contentEquals(engine.summary(now(), elapsed())) != true) startReconcile(s)
-    }
+    } }
 
     /** Drops connections that never completed HELLO and times out stalled transfers, so a silent peer cannot hold resources. */
     fun dropStale() {
@@ -160,6 +176,11 @@ internal class Exchange(
             // A peer that never answers is gone (killed app, stale link); free the slot so a fresh link can form.
             if (s.reconcile != null && t - s.reconcileStarted > RECONCILE_TIMEOUT_MS) { log("reconciliation timed out with ${s.label}; dropping"); drop(s); continue }
             s.requests.entries.removeAll { it.value.isEmpty() }
+            // Open requests that neither begin nor get answered: the settled release above never fires while they are
+            // open, and other messages keep lastActivity fresh, so this is what frees such a session.
+            if (s.requests.isNotEmpty() && t - s.lastProgress > TRANSFER_TIMEOUT_MS) {
+                log("no progress on ${s.requests.values.sumOf { it.size }} requested IDs from ${s.label}; dropping"); drop(s); continue
+            }
             if (s.peer != null) pump(s)
         }
     }
@@ -186,8 +207,11 @@ internal class Exchange(
         s.link.hello(s.handle)
         s.side = if (compareUnsigned(s.nonce, m.nonce) < 0) 0 else 1
         m.extensions.firstOrNull { it["\$type"] == Messages.TIME_HINT }?.let { hint ->
-            val peerNow = hint["now"] as? Long; val confidence = (hint["confidence"] as? Long)?.toInt()
-            if (peerNow != null && confidence != null && confidence in 0..3) onTimeHint(s.label, peerNow - now() / 1000, confidence)
+            // Range-check before any arithmetic: a peer may send any CBOR integer, and a bounded `now` keeps the delta
+            // (and its abs() in the skew warning) far from overflow. Out-of-range hints are ignored, the session goes on.
+            val peerNow = hint["now"] as? Long; val confidence = hint["confidence"] as? Long
+            if (peerNow != null && peerNow in 0..MAX_TIME_HINT_SECONDS && confidence != null && confidence in 0L..3L)
+                onTimeHint(s.label, peerNow - now() / 1000, confidence.toInt())
         }
         log("hello from ${s.label} on ${s.link.name}:${s.handle} side=${s.side} max=${m.maxBundleBytes} msg=${m.maxMessageBytes} credit=${m.initialCredit}")
         if (s.side == 0) startReconcile(s)
@@ -201,7 +225,8 @@ internal class Exchange(
 
     private fun startReconcile(s: Session) {
         val items = candidates()
-        val neg = Negentropy(items, frameLimit(s) - Messages.RECONCILE_OVERHEAD)
+        // Collecting "need" stops at the same cap as open WANTs (see want()); the reconciliation still runs to its end.
+        val neg = Negentropy(items, frameLimit(s) - Messages.RECONCILE_OVERHEAD, maxOpenWants)
         s.reconcile = neg; s.reconcileId = s.nextReconcile++; s.reconcileStarted = elapsed()
         s.reconcileCandidates = items.mapTo(hashSetOf()) { hex(it.id) }
         s.sawReconcile = true
@@ -232,11 +257,20 @@ internal class Exchange(
         send(s, Messages.encode(Msg.Reconcile(m.id, responder.reconcile(m.message) ?: return)))
     }
 
-    private fun want(s: Session, ids: List<String>) {
-        val owned = engine.entries().mapTo(hashSetOf()) { it.event.id }
+    private fun want(s: Session, ids: List<String>, owned: Set<String> = owned()) {
         val open = s.requests.values.flatten().toSet()
-        val missing = ids.filter { it !in owned && it !in refused && it !in open && !skip(it) }.distinct()
+        val wanted = ids.filter { it !in owned && it !in refused && it !in open }.distinct()
+        // The bound on state a peer controls: at most maxOpenWants IDs open per session. No lower cap: the sender orders by
+        // priority only across what was asked, so asking for less costs priority. An honest peer holding more than this
+        // many events we lack loses only that choice beyond the cap; the excess is not kept anywhere and is found again by
+        // the next reconciliation or session. The real fix is exchanging in rounds, which needs a protocol change.
+        val missing = wanted.take((maxOpenWants - open.size).coerceAtLeast(0))
+        if (missing.size < wanted.size && !s.wantCapped) {
+            s.wantCapped = true
+            log("${s.label} offers more than $maxOpenWants events we lack; ${wanted.size - missing.size} wait for a later reconciliation")
+        }
         if (missing.isEmpty()) return
+        if (open.isEmpty()) s.lastProgress = elapsed() // only the first open request starts the clock; later WANTs never reset it
         for (chunk in missing.chunked(Messages.idsPerMessage(frameLimit(s)))) {
             val id = s.nextRequest++
             s.requests[id] = chunk.toMutableSet()
@@ -244,6 +278,8 @@ internal class Exchange(
         }
         log("want ${missing.size} from ${s.label}")
     }
+
+    private fun owned(): Set<String> = engine.entries().mapTo(hashSetOf()) { it.event.id }
 
     private fun inventory(s: Session, candidates: Set<String> = engine.inventory(now(), elapsed()).toSet()) {
         val allowed = engine.entries().filter { allowedAuthor == null || it.event.pubkey == allowedAuthor }.mapTo(hashSetOf()) { it.event.id }
@@ -256,9 +292,13 @@ internal class Exchange(
     private fun want(s: Session, m: Msg.Want) {
         val eligible = engine.inventory(now(), elapsed()).toSet()
         val allowed = engine.entries().filter { allowedAuthor == null || it.event.pubkey == allowedAuthor }.mapTo(hashSetOf()) { it.event.id }
+        val queued = s.queue.mapTo(hashSetOf()) { it.first }
         for (id in m.ids) {
             val h = hex(id)
-            if (h in eligible && h in allowed) s.queue += h to m.requestId
+            // An ID already queued is not queued twice, so the queue stays within our store. This request's entry is
+            // closed (mesh §5.7: every requested event ends in BEGIN or RESULT); the earlier request delivers the event.
+            if (h in queued) send(s, Messages.encode(Msg.Result(Msg.Target.Event(s.peerSide, m.requestId, id), Messages.RESULT_UNAVAILABLE, Messages.REASON_NONE)))
+            else if (h in eligible && h in allowed) { s.queue += h to m.requestId; queued += h }
             else send(s, Messages.encode(Msg.Result(Msg.Target.Event(s.peerSide, m.requestId, id), Messages.RESULT_UNAVAILABLE, Messages.REASON_MISSING)))
         }
         // mesh §9: higher effective priority first across everything this peer is waiting for.
@@ -320,7 +360,7 @@ internal class Exchange(
             }
             is Msg.Target.Event -> {
                 if (target.side != s.side) return
-                s.requests[target.requestId]?.remove(hex(target.id))
+                if (s.requests[target.requestId]?.remove(hex(target.id)) == true) s.lastProgress = elapsed()
             }
             is Msg.Target.Object -> Unit
         }
@@ -331,6 +371,7 @@ internal class Exchange(
         fun reply(code: Int, reason: Int) { s.closedIncoming += m.transferId; trimClosed(s); send(s, Messages.encode(Msg.Result(Msg.Target.Transfer(s.peerSide, m.transferId), code, reason))) }
         val request = s.requests[m.requestId]
         if (request == null || id !in request) { reply(Messages.RESULT_REJECTED, Messages.REASON_POLICY); return }
+        s.lastProgress = elapsed()
         if (engine.entries().any { it.event.id == id }) { request.remove(id); s.peerHas += id; reply(Messages.RESULT_ALREADY_HELD, Messages.REASON_NONE); return }
         if (m.length > MeshPolicy.MAX_BUNDLE_BYTES) { request.remove(id); reply(Messages.RESULT_REJECTED, Messages.REASON_SIZE); return }
         if (s.incoming.size >= MAX_OUTSTANDING || m.transferId in s.incoming) { reply(Messages.RESULT_REJECTED, Messages.REASON_RESOURCES); return }
@@ -346,7 +387,7 @@ internal class Exchange(
     }
 
     private fun append(s: Session, t: Session.InTransfer, fragment: ByteArray) {
-        t.lastActivity = elapsed()
+        t.lastActivity = elapsed(); s.lastProgress = t.lastActivity
         if (t.buffer.size() + fragment.size > t.granted || t.buffer.size() + fragment.size > t.length) {
             s.incoming.remove(t.id); s.closedIncoming += t.id; trimClosed(s)
             s.requests[t.requestId]?.remove(t.eventId)
@@ -427,5 +468,12 @@ internal class Exchange(
         const val SETTLED_MS = 5_000L
         const val TRANSFER_TIMEOUT_MS = 90_000L
         const val RECONCILE_TIMEOUT_MS = 60_000L
+        /**
+         * Bounds the event IDs one session leaves open in our WANTs and in a reconciliation's need set (2 MiB of IDs). A
+         * peer offering more loses only priority choice beyond it; the rest waits for the next reconciliation (see want()).
+         */
+        const val MAX_OPEN_WANT_IDS = 65_536
+        /** mesh.time: the largest `now` (Unix seconds, ~year 36812) a time hint may carry to be used. */
+        const val MAX_TIME_HINT_SECONDS = 1L shl 40
     }
 }

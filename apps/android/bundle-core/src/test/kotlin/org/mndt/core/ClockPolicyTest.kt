@@ -81,6 +81,17 @@ class ClockPolicyTest {
         assertEquals(original.event, third.entries().single().event)
     }
 
+    @Test fun originalBytesWithSavedAgeRestoreExactlyLikeACheckpoint() {
+        val original = source()
+        val first = MeshEngine()
+        val entry = first.accept(original.bytes, now, 100)!!
+        val snapshot = MeshEngine().restore(first.checkpoint(entry, now, 2100).bytes, now, now, 5100, downtimeMillis = 3000)!!
+        val separate = MeshEngine().restore(entry.bytes, now, now, 5100, downtimeMillis = 3000, ageMillis = first.age(entry, 2100))!!
+        assertArrayEquals(snapshot.bytes, separate.bytes)
+        assertEquals(snapshot.copy(bytes = separate.bytes), separate)
+        assertEquals(5000, cborUnmarshalBundle(separate.bytes).getAgeBlockData()!!.age)
+    }
+
     @Test fun missingDowntimeAndRegressedElapsedFailBoundedRatherThanResettingAge() {
         val original = source()
         val live = MeshEngine()

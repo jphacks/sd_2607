@@ -24,27 +24,31 @@ import org.mndt.app.ui.theme.Mosimo
 const val CONTACT_ADDRESS = "contact@mosimo.jisaku.dev"
 private const val TERMS_ACCEPTED = "termsAccepted"
 
-private var termsAccepted: MutableState<Boolean>? = null
+private val appFlags = mutableMapOf<String, MutableState<Boolean>>()
 
 /**
- * Whether the terms were agreed, in the same "app" preferences as the timeline's read marker.
- * One state for the whole process, so agreeing in [TermsAgreement] also updates the screen that showed it.
+ * A Boolean in the same "app" preferences as the timeline's read marker. One state per key for the whole process,
+ * so changing it on one screen (or one post card) also updates every other place that shows it.
  */
 @Composable
-fun rememberTermsAccepted(): MutableState<Boolean> {
+fun rememberAppFlag(key: String, default: Boolean): MutableState<Boolean> {
     val context = LocalContext.current.applicationContext
-    return remember {
-        termsAccepted ?: run {
+    return remember(key) {
+        appFlags.getOrPut(key) {
             val prefs = context.getSharedPreferences("app", Context.MODE_PRIVATE)
-            val state = mutableStateOf(prefs.getBoolean(TERMS_ACCEPTED, false))
+            val state = mutableStateOf(prefs.getBoolean(key, default))
             object : MutableState<Boolean> by state {
                 override var value: Boolean
                     get() = state.value
-                    set(v) { prefs.edit { putBoolean(TERMS_ACCEPTED, v) }; state.value = v }
-            }.also { termsAccepted = it }
+                    set(v) { prefs.edit { putBoolean(key, v) }; state.value = v }
+            }
         }
     }
 }
+
+/** Whether the terms were agreed; agreeing in [TermsAgreement] also updates the screen that showed it. */
+@Composable
+fun rememberTermsAccepted(): MutableState<Boolean> = rememberAppFlag(TERMS_ACCEPTED, false)
 
 /** Shown before the first post, annotations included: agreed terms with zero tolerance for objectionable content. */
 @Composable

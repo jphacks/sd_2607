@@ -4,6 +4,7 @@ import android.location.Location
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Edit
@@ -17,6 +18,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.compose.koinInject
@@ -46,7 +48,15 @@ fun endorsers(annotations: List<PostView>): Set<String> =
 private fun Location.origin() = Extensions.origin(Origin((latitude * 1e6).roundToLong(), (longitude * 1e6).roundToLong(),
     if (hasAccuracy()) (accuracy * 1000).roundToLong() else null))
 
-/** 「✓ 確認した N」「補足する」「訂正を投稿」 for a user post; publishes #annotation posts, with origin when a fix exists. */
+/** 「現在地を付ける」 for annotation posts: off until the user turns it on (privacy policy §5), remembered across launches. */
+private const val ANNOTATION_LOCATION = "annotationLocation"
+
+/** Extensions of an annotation post; [origin] is attached only when [withLocation] (the user's switch) is on. */
+internal fun annotationExtensions(relation: Relation, targetId: String, origin: Map<String, Any?>?, withLocation: Boolean,
+    connectivity: Map<String, Any?>): List<Map<String, Any?>> =
+    listOfNotNull(Extensions.annotation(relation, targetId), origin.takeIf { withLocation }, connectivity)
+
+/** 「✓ 確認した N」「補足する」「訂正を投稿」 for a user post; publishes #annotation posts, with origin only if the user chose it. */
 @Composable
 fun AnnotationActions(target: PostView, annotations: List<PostView>, modifier: Modifier = Modifier) {
     val mesh = koinInject<MeshCoordinator>()
@@ -56,20 +66,28 @@ fun AnnotationActions(target: PostView, annotations: List<PostView>, modifier: M
     val endorsed = endorsers(annotations)
     var sent by remember(target.id) { mutableStateOf(false) }
     var writing by remember { mutableStateOf<Relation?>(null) }
+    var withLocation by rememberAppFlag(ANNOTATION_LOCATION, false)
     val agreed = rememberTermsGate()
     val context = LocalContext.current
     fun send(relation: Relation, text: String) =
-        mesh.publish(text, listOfNotNull(Extensions.annotation(relation, target.id), here?.origin(), connectivity(context)))
-    Row(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        val mine = sent || state.did in endorsed || state.publicKey in endorsed
-        Action("確認した ${endorsed.size}", Icons.Outlined.Check, Mosimo.safe, enabled = !mine) {
-            agreed {
-                sent = true
-                send(Relation.ENDORSEMENT, "確認しました：" + target.body().take(20))
+        mesh.publish(text, annotationExtensions(relation, target.id, here?.origin(), withLocation, connectivity(context)))
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val mine = sent || state.did in endorsed || state.publicKey in endorsed
+            Action("確認した ${endorsed.size}", Icons.Outlined.Check, Mosimo.safe, enabled = !mine) {
+                agreed {
+                    sent = true
+                    send(Relation.ENDORSEMENT, "確認しました：" + target.body().take(20))
+                }
             }
+            Action("補足する", Icons.Outlined.Edit, Mosimo.textSecondary) { agreed { writing = Relation.SUPPLEMENT } }
+            Action("訂正を投稿", Icons.Outlined.Flag, Mosimo.textSecondary) { agreed { writing = Relation.CORRECTION } }
         }
-        Action("補足する", Icons.Outlined.Edit, Mosimo.textSecondary) { agreed { writing = Relation.SUPPLEMENT } }
-        Action("訂正を投稿", Icons.Outlined.Flag, Mosimo.textSecondary) { agreed { writing = Relation.CORRECTION } }
+        Row(Modifier.toggleable(withLocation, role = Role.Switch) { withLocation = it }, verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Switch(withLocation, onCheckedChange = null)
+            Text("現在地を付ける", style = MaterialTheme.typography.labelMedium, color = Mosimo.textSecondary)
+        }
     }
     writing?.let { relation ->
         AnnotateDialog(if (relation == Relation.SUPPLEMENT) "補足する" else "訂正を投稿", onDismiss = { writing = null }) {

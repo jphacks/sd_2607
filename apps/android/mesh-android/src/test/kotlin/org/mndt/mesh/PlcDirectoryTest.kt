@@ -196,4 +196,17 @@ class PlcDirectoryTest {
         // Restoring the old disk boolean similarly conveys history, never current authority.
         assertEquals(PlcCurrentState.UNKNOWN, PlcObservation(true).current)
     }
+
+    @Test fun registrationFlagFallsBackToTheOldKeyOnlyWhenTheNewOneIsAbsent() {
+        val new = "mosimo.plc.registration.enabled"; val old = "mndt.plc.registration.enabled"
+        fun flag(vararg meta: Pair<String, Boolean>) = mapOf(*meta).let { m -> metadataFlag(new, old, m::containsKey) { m.getValue(it) } }
+        // The reference app's manifest sets only the old key.
+        assertTrue(flag(old to true))
+        assertFalse(flag(old to false))
+        assertTrue(flag(new to true))
+        // The new key wins whenever it is present.
+        assertFalse(flag(new to false, old to true))
+        assertTrue(flag(new to true, old to false))
+        assertFalse(flag())
+    }
 }

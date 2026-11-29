@@ -1,17 +1,21 @@
 package org.mndt.app.alert
 
 import org.mndt.app.ui.map.distanceMeters
+import org.mndt.app.ui.map.geohashBounds
 import org.mndt.app.ui.map.regionsContain
 import org.mndt.app.ui.map.regionsDistanceMeters
 import org.mndt.app.ui.map.supersededJma
 import org.mndt.app.ui.post.Category
 import org.mndt.app.ui.post.allClear
+import org.mndt.app.ui.post.annotationsByTarget
 import org.mndt.app.ui.post.category
+import org.mndt.app.ui.post.endorsers
 import org.mndt.app.ui.post.officialHazard
 import org.mndt.app.ui.post.scaleLabel
 import org.mndt.app.ui.post.title
 import org.mndt.mesh.HazardKind
 import org.mndt.mesh.PostView
+import org.mndt.mesh.Region
 
 /** Official notices this recent (by created_at) are alerted: the first sync after install or a long gap must not ring for old ones. */
 const val ALERT_WINDOW_SECONDS = 6 * 3600L
@@ -19,6 +23,18 @@ const val ALERT_WINDOW_SECONDS = 6 * 3600L
 const val NEARBY_WINDOW_SECONDS = 3600L
 /** A user's danger report is alerted when its origin or area comes this close to the phone. */
 const val NEARBY_METERS = 2_000.0
+/**
+ * Endorsements (annotation with the endorsement relation) from someone other than the poster and this device that a
+ * danger report without a confirmed chain needs before it alerts anyone.
+ * ponytail: counts keys, so one person with several keys can endorse their own report; the upgrade path is
+ * reputation from an author's history and linked accounts.
+ */
+const val MIN_ENDORSERS = 1
+/**
+ * The largest declared area (circle radius, or a geohash cell's half-diagonal) that counts for the proximity of a report
+ * without a confirmed chain; a wider claim would reach every phone in it. Its origin point counts regardless.
+ */
+const val AREA_CAP_METERS = 10_000.0
 /** Alerts within this long of the first one fold into its notification as 「ほかN件」. */
 const val ALERT_BATCH_MILLIS = 30_000L
 /** Severities alerted when the phone is known to be inside the notice's area; outside it nothing is. */
@@ -45,15 +61,17 @@ data class Alert(val post: PostView, val genre: AlertGenre, val silent: Boolean 
  *   post of their series (jma §5.3): Extreme, Severe or Moderate when [here] is known and inside the area; nothing when it is
  *   known and outside; only Extreme when the area or the fix is unknown.
  * - Anyone else's 「［危険］」 post that is not an official hazard, created within [NEARBY_WINDOW_SECONDS], whose origin or
- *   area is within [NEARBY_METERS] of a known [here].
+ *   area is within [NEARBY_METERS] of a known [here]. Without a chain confirmed now it also needs [MIN_ENDORSERS]
+ *   independent endorsements, and only areas up to [AREA_CAP_METERS] count; it alerts once they arrive.
  * [here] is null when the fix is unknown or too old.
  * An official alert whose group (public §8.1) already has an alerted post at least as severe comes back [Alert.silent]:
  * one of the [handled] ones, or a more severe one of this same call.
  */
 fun alertCandidates(posts: List<PostView>, me: String, nowSeconds: Long, here: Pair<Double, Double>?, handled: Set<String>): List<Alert> {
+    val annotations = annotationsByTarget(posts)
     val fresh = posts.filter { it.id !in handled && it.pubkey != me }.mapNotNull { p ->
         if (p.officialHazard) officialGenre(p, nowSeconds, here)?.let { Alert(p, it) }
-        else Alert(p, AlertGenre.NEARBY_DANGER).takeIf { nearbyDanger(p, nowSeconds, here) }
+        else Alert(p, AlertGenre.NEARBY_DANGER).takeIf { nearbyDanger(p, nowSeconds, here, independentEndorsers(p, annotations[p.id].orEmpty(), me)) }
     }
     if (fresh.none { it.genre != AlertGenre.NEARBY_DANGER }) return fresh
     // Replacement needs the whole list: the newer post of the series may be one already handled.
@@ -87,11 +105,23 @@ private fun officialGenre(p: PostView, nowSeconds: Long, here: Pair<Double, Doub
     }
 }
 
-private fun nearbyDanger(p: PostView, nowSeconds: Long, here: Pair<Double, Double>?): Boolean {
+private fun nearbyDanger(p: PostView, nowSeconds: Long, here: Pair<Double, Double>?, endorsers: Int): Boolean {
     if (here == null || p.category() != Category.DANGER || nowSeconds - p.createdAt > NEARBY_WINDOW_SECONDS) return false
+    val confirmed = p.chain?.confirmedNow == true
+    if (!confirmed && endorsers < MIN_ENDORSERS) return false
     val (lat, lng) = here
     val origin = p.ext.origin?.let { distanceMeters(it.lat / 1e6, it.lon / 1e6, lat, lng) }
-    return listOfNotNull(origin, regionsDistanceMeters(p.ext.regions, lat, lng)).any { it <= NEARBY_METERS }
+    val regions = if (confirmed) p.ext.regions else p.ext.regions.filter(::smallArea)
+    return listOfNotNull(origin, regionsDistanceMeters(regions, lat, lng)).any { it <= NEARBY_METERS }
+}
+
+/** Distinct endorsers of [p] among its [annotations], leaving out its author (by key or DID) and this device ([me]). */
+private fun independentEndorsers(p: PostView, annotations: List<PostView>, me: String): Int =
+    endorsers(annotations.filter { a -> a.pubkey != p.pubkey && a.pubkey != me && (a.did == null || a.did != p.did) }).size
+
+private fun smallArea(r: Region): Boolean = when (r) {
+    is Region.Circle -> r.r / 1000.0 <= AREA_CAP_METERS
+    is Region.Geohash -> runCatching { geohashBounds(r.hash) }.getOrNull()?.let { b -> distanceMeters(b[0], b[1], b[2], b[3]) / 2 <= AREA_CAP_METERS } == true
 }
 
 /** Official Extreme first, then Severe, Moderate, and users' reports last: the head of a new batch. */

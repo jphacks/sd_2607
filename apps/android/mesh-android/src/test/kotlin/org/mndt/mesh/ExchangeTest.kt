@@ -44,10 +44,11 @@ class ExchangeTest {
 
     private class Node(val engine: MeshEngine, val exchange: Exchange)
     private fun node(messageLimit: Int = Exchange.MESSAGE_LIMIT, credit: Int = Exchange.INITIAL_CREDIT,
-        accepted: (org.mndt.core.StoredBundle) -> Unit = {}, forwarded: (String, String) -> Unit = { _, _ -> }): Node {
+        accepted: (org.mndt.core.StoredBundle) -> Unit = {}, forwarded: (String, String) -> Unit = { _, _ -> },
+        maxOpenWants: Int = Exchange.MAX_OPEN_WANT_IDS): Node {
         val engine = MeshEngine()
         return Node(engine, Exchange(engine, { now }, { clock }, accepted = accepted, forwarded = forwarded,
-            messageLimit = messageLimit, initialCredit = credit))
+            messageLimit = messageLimit, initialCredit = credit, maxOpenWants = maxOpenWants))
     }
     private fun connect(a: Node, b: Node, chunk: Int = 20): Pair<Wired, Wired> {
         val la = Wired(chunk); val lb = Wired(chunk)
@@ -149,6 +150,30 @@ class ExchangeTest {
         assertThrows(BlockedAuthor::class.java) { b.engine.originate(bad, now, clock) }
     }
 
+    @Test fun reportedIdsAreStillRequestedAndOnlyNonExemptOnesAreRefusedThenNotRewanted() {
+        val poster = author(); val r1 = author(); val r2 = author()
+        val official = poster.createPost("市からのお知らせ", now).event
+        val ordinary = poster.createPost("普通の投稿", now - 1000).event
+        val confirmed = org.mndt.core.PublicIngress.ChainView(org.mndt.core.Attest.ChainState.VERIFIED, false,
+            org.mndt.core.Attest.RevocationState.NOT_REVOKED_AS_KNOWN, "市", null, emptyList(), null, "verified")
+        // B is wired as MeshCoordinator wires it, and heard two reports on each post before either arrived.
+        val moderation = org.mndt.core.Moderation(chain = { if (it.id == official.id) confirmed else null })
+        listOf(official, ordinary).forEach { t -> listOf(r1, r2).forEach { moderation.absorb(it.createReport(t, "spam", nowMillis = now)) } }
+        val a = node(); val b = node(); val c = node()
+        b.engine.admit = { !moderation.stopped(it) }; b.engine.suppressed = { moderation.stopped(it) }
+        a.engine.originate(official, now, clock); a.engine.originate(ordinary, now, clock)
+        val (_, lb) = connect(a, b)
+        val wanted = lb.sent.filterIsInstance<Msg.Want>().flatMap { w -> w.ids.map(::hexOf) }.toSet()
+        assertEquals("both reported IDs were requested", setOf(official.id, ordinary.id), wanted)
+        assertEquals(setOf(official.id), b.ids())
+        assertEquals(Messages.REASON_POLICY, lb.sent.filterIsInstance<Msg.Result>().single { it.code == Messages.RESULT_REJECTED }.reason)
+        a.exchange.clear(); b.exchange.clear()
+        val (_, again) = connect(a, b)
+        assertTrue("the refused ID is not requested again", again.sent.filterIsInstance<Msg.Want>().none { w -> w.ids.any { hexOf(it) == ordinary.id } })
+        connect(b, c)
+        assertEquals("B forwards the official post", setOf(official.id), c.ids())
+    }
+
     @Test fun storedResultOnlyAfterDurableSave() {
         val order = mutableListOf<String>()
         val a = node(forwarded = { id, _ -> order += "forwarded:$id" })
@@ -187,5 +212,92 @@ class ExchangeTest {
         assertEquals(1, b.exchange.sessions.size)
     }
 
+    @Test fun outOfRangeTimeHintsAreIgnoredAndTheSessionStaysUp() {
+        fun skewsFor(peerNow: Long, confidence: Long = 2): List<Long> {
+            val skews = mutableListOf<Long>()
+            val a = Exchange(MeshEngine(), { now }, { clock }, onTimeHint = { _, delta, _ -> skews += delta })
+            val link = Wired(); link.ends["x"] = node().exchange to Wired()
+            a.connected(link, "x", null)
+            val hint = mapOf("\$type" to Messages.TIME_HINT, "now" to peerNow, "confidence" to confidence)
+            a.message(link, "x", Messages.encode(Msg.Hello(ByteArray(8) { 7 }, 65_536, Messages.ROUTE_GATT, 4096, 16_384, listOf(hint))))
+            wire.clear()
+            assertNotNull("session completed HELLO", a.sessions.values.single().peer)
+            assertTrue(link.rejected.isEmpty())
+            return skews
+        }
+        for (bad in listOf(Long.MIN_VALUE, -1L, Exchange.MAX_TIME_HINT_SECONDS + 1, Long.MAX_VALUE)) assertEquals(emptyList<Long>(), skewsFor(bad))
+        // A confidence that only looks valid after truncation to Int is ignored too.
+        assertEquals(emptyList<Long>(), skewsFor(now / 1000, (1L shl 32) + 2))
+        assertEquals(listOf(30L), skewsFor(now / 1000 + 30))
+    }
+
+    /** A session whose peer only answers what the test sends: HELLO done, peer nonce zero so we are side 1 and start no reconciliation. */
+    private fun rawSession(x: Exchange): Pair<Wired, Session> {
+        val link = Wired(); link.ends["x"] = node().exchange to Wired()
+        x.connected(link, "x", null)
+        x.message(link, "x", Messages.encode(Msg.Hello(ByteArray(8), 65_536, Messages.ROUTE_GATT, 4096, 16_384, emptyList())))
+        wire.clear()
+        return link to x.sessions.values.single()
+    }
+    private fun Exchange.offer(link: Wired, ids: List<ByteArray>) { message(link, "x", Messages.encode(Msg.Inventory(ids))); wire.clear() }
+    private fun randomIds(n: Int) = List(n) { kotlin.random.Random.nextBytes(32) }
+    private fun Session.open() = requests.values.sumOf { it.size }
+
+    @Test fun openWantsStopAtTheCapAndTheSessionKeepsWorking() {
+        val engine = MeshEngine()
+        val held = author().createPost("持っている", now).event.also { engine.originate(it, now, clock) }
+        val x = Exchange(engine, { now }, { clock }, maxOpenWants = 3)
+        val (link, s) = rawSession(x)
+        x.offer(link, randomIds(5) + bytesOf(held.id))
+        assertEquals("exactly the cap is open", 3, s.open())
+        assertEquals("peerHas records only what we hold", setOf(held.id), s.peerHas)
+        assertEquals(1, x.sessions.size)
+        x.offer(link, randomIds(2))
+        assertEquals("nothing over the cap is wanted later either", 3, s.open())
+        // End to end: a peer holding more than the cap still delivers within the cap, and the session stays up.
+        val events = (0 until 5).map { author().createPost("cap $it", now - it * 1000L).event }
+        val receiver = node(maxOpenWants = 3); val sender = node()
+        events.forEach { sender.engine.originate(it, now, clock) }
+        connect(receiver, sender)
+        assertTrue("transfers completed", receiver.ids().size >= 3)
+        assertEquals(1, receiver.exchange.sessions.size)
+        // The rest waits for the next reconciliation.
+        receiver.exchange.clear(); sender.exchange.clear()
+        connect(receiver, sender)
+        assertEquals(events.map { it.id }.toSet(), receiver.ids())
+    }
+
+    @Test fun aPeerThatFillsTheCapAndNeverDeliversIsDropped() {
+        val x = Exchange(MeshEngine(), { now }, { clock }, maxOpenWants = 3)
+        val (link, s) = rawSession(x)
+        x.offer(link, randomIds(5))
+        assertEquals(3, s.open())
+        clock += Exchange.TRANSFER_TIMEOUT_MS / 2
+        // More offers keep the link busy but are no progress: nothing is wanted and the clock is not reset.
+        x.offer(link, randomIds(5))
+        x.dropStale(); wire.clear()
+        assertEquals(1, x.sessions.size)
+        clock += Exchange.TRANSFER_TIMEOUT_MS / 2 + 1
+        x.dropStale(); wire.clear()
+        assertTrue(x.sessions.isEmpty())
+    }
+
+    @Test fun aRepeatedWantQueuesAnIdOnceAndClosesTheDuplicateRequest() {
+        val a = node()
+        val events = (0 until Exchange.MAX_OUTSTANDING + 2).map { author().createPost("q $it", now - it * 1000L).event }
+        events.forEach { a.engine.originate(it, now, clock) }
+        val (link, s) = rawSession(a.exchange)
+        a.exchange.message(link, "x", Messages.encode(Msg.Want(1, events.map { bytesOf(it.id) }))); wire.clear()
+        // MAX_OUTSTANDING transfers await RESULT; the other two wait in the queue.
+        val queued = s.queue.map { it.first }
+        assertEquals(2, queued.size)
+        a.exchange.message(link, "x", Messages.encode(Msg.Want(2, queued.map(::bytesOf)))); wire.clear()
+        assertEquals(queued, s.queue.map { it.first })
+        val closed = link.sent.filterIsInstance<Msg.Result>().filter { (it.target as? Msg.Target.Event)?.requestId == 2L }
+        assertEquals(queued.toSet(), closed.map { hexOf((it.target as Msg.Target.Event).id) }.toSet())
+        assertTrue(closed.all { it.code == Messages.RESULT_UNAVAILABLE && it.reason == Messages.REASON_NONE })
+    }
+
+    private fun bytesOf(h: String) = ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
     private fun hexOf(b: ByteArray) = b.joinToString("") { "%02x".format(it.toInt() and 255) }
 }

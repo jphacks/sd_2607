@@ -7,8 +7,10 @@ import java.io.ByteArrayOutputStream
  * `RECONCILE` payload. One instance holds one side's candidate set for one reconciliation. The initiator calls
  * [initiate] and then [reconcile] on each reply until it returns null; the responder calls [reconcile] on each
  * query. [frameSizeLimit] bounds one message (0 = unlimited); each `RECONCILE` must still fit the peer's limit.
+ * [needLimit] caps [needIds]: the peer decides how many IDs it lists, so collecting stops there while the
+ * reconciliation itself runs to its normal end; the rest is found again by a later reconciliation.
  */
-class Negentropy(items: Collection<Item>, private val frameSizeLimit: Int = 0) {
+class Negentropy(items: Collection<Item>, private val frameSizeLimit: Int = 0, private val needLimit: Int = Int.MAX_VALUE) {
     class Item(val timestamp: Long, val id: ByteArray) : Comparable<Item> {
         init { require(timestamp >= 0 && id.size == ID_SIZE) }
         override fun compareTo(other: Item): Int = compareItem(timestamp, id, other.timestamp, other.id)
@@ -89,7 +91,7 @@ class Negentropy(items: Collection<Item>, private val frameSizeLimit: Int = 0) {
                             val key = hex(items[i].id)
                             if (theirs.remove(key) == null) have += items[i].id
                         }
-                        need += theirs.values
+                        need += theirs.values.take((needLimit - need.size).coerceAtLeast(0))
                     } else {
                         doSkip()
                         val ids = ByteArrayOutputStream()
